@@ -12,6 +12,13 @@ DB=${2:?usage: e2e.sh <path-to-taskly-api> <database-url>}
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 cd "$(dirname "$0")/.."
 
+# Create a missing PostgreSQL database (SQLite files are created by `migrate`).
+if [[ $DB == postgres* ]]; then
+  server=${DB%/*} name=${DB##*/}
+  psql "$server/postgres" -Xqtc "SELECT 1 FROM pg_database WHERE datname = '$name'" | grep -q 1 \
+    || psql "$server/postgres" -Xqc "CREATE DATABASE \"$name\""
+fi
+
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 LOG=$(mktemp -t taskly-e2e-backend.XXXXXX)
 

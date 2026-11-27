@@ -1,3 +1,22 @@
+# Every backend serves the SAME database with the same JWT secret: they are
+# interchangeable (spec/README.md). Pick the one behind the web app with
+# API_UPSTREAM on the `ui` service.
+#
+#   docker compose up --build            → http://localhost:3000
+#   docker compose exec api-rust taskly-api make-admin you@example.com
+
+x-backend: &backend
+  environment: &backend-env
+    DEBUG: "1"                     # local development: Secure cookies off, console emails
+    DATABASE_URL: postgresql://taskly:taskly@db:5432/taskly
+    JWT_SECRET: local-development-secret-change-me-0123456789
+    APP_URL: http://localhost:3000
+    EMAIL_BACKEND: console
+    TRUST_PROXY: "1"               # behind the ui service's nginx
+  depends_on:
+    db:
+      condition: service_healthy
+
 services:
   db:
     image: postgres:17
@@ -9,68 +28,32 @@ services:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./docker/initdb:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U taskly -d taskly"]
       interval: 3s
       retries: 10
 
-  web:
-    build: .
-    command: sh -c "python manage.py migrate && python manage.py runserver 0.0.0.0:8000"
-    env_file: .env
-    environment:
-      POSTGRES_HOST: db
-    ports:
-      - "8000:8000"
-    volumes:
-      - .:/app
-    depends_on:
-      db:
-        condition: service_healthy
-
   api-c:
-    build: ./c-api
-    environment:
-      DEBUG: "1"
-      TRUST_PROXY: "1"  # behind the ui service's nginx, which sets X-Forwarded-For
-      DATABASE_URL: postgresql://taskly:taskly@db:5432/taskly_c
-      APP_URL: http://localhost:3000
-      CORS_ALLOW_ORIGIN: http://localhost:3000
-      EMAIL_BACKEND: console
-    ports:
-      - "8080:8080"
-    depends_on:
-      db:
-        condition: service_healthy
+    <<: *backend
+    build: { context: ., dockerfile: backends/c/Dockerfile }
+    ports: ["8081:8080"]
 
-  api-rs:
-    build: ./rs-api
-    environment:
-      DEBUG: "1"
-      TRUST_PROXY: "1"  # behind the ui service's nginx, which sets X-Forwarded-For
-      DATABASE_URL: postgresql://taskly:taskly@db:5432/taskly_rs
-      APP_URL: http://localhost:3000
-      CORS_ALLOW_ORIGIN: http://localhost:3000
-      EMAIL_BACKEND: console
-    ports:
-      - "8081:8080"
-    depends_on:
-      db:
-        condition: service_healthy
+  api-rust:
+    <<: *backend
+    build: { context: ., dockerfile: backends/rust/Dockerfile }
+    ports: ["8082:8080"]
 
-  # Web app (SolidJS) + nginx. One origin for the UI and the API.
-  # Switch backends with API_UPSTREAM: api-rs:8080 or api-c:8080.
+  api-django:
+    <<: *backend
+    build: { context: ., dockerfile: backends/django/Dockerfile }
+    ports: ["8083:8080"]
+
   ui:
-    build:
-      context: .
-      dockerfile: web/Dockerfile
+    build: { context: ., dockerfile: frontend/Dockerfile }
     environment:
-      API_UPSTREAM: api-rs:8080
-    ports:
-      - "3000:80"
-    depends_on:
-      - api-rs
+      API_UPSTREAM: api-rust:8080  # or api-c:8080 / api-django:8080
+    ports: ["3000:80"]
+    depends_on: [api-c, api-rust, api-django]
 
 volumes:
   pgdata:
