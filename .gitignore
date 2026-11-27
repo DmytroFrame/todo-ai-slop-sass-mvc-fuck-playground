@@ -8,15 +8,15 @@
 # Python
 __pycache__/
 *.pyc
-db.sqlite3
+*.sqlite3
 staticfiles/
 
 # Build output
-c-api/build/
-c-api/build-*/
-rs-api/target/
-web/node_modules/
-web/dist/
-web/test-results/
-web/playwright-report/
-web/src/api/schema.d.ts
+backends/c/build/
+backends/c/build-*/
+backends/rust/target/
+frontend/node_modules/
+frontend/dist/
+frontend/test-results/
+frontend/playwright-report/
+frontend/src/api/schema.d.ts
