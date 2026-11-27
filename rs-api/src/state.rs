@@ -1,0 +1,66 @@
+use std::sync::Arc;
+
+use sqlx::PgPool;
+
+use crate::config::Config;
+use crate::crypto::Argon2Settings;
+use crate::mailer::Mailer;
+use crate::ratelimit::RateLimiter;
+
+#[derive(Clone)]
+pub struct AppState(Arc<Inner>);
+
+pub struct Inner {
+    pub db: PgPool,
+    pub config: Config,
+    pub mailer: Mailer,
+    pub limiter: RateLimiter,
+}
+
+impl AppState {
+    pub fn new(db: PgPool, config: Config, mailer: Mailer) -> Self {
+        AppState(Arc::new(Inner {
+            db,
+            config,
+            mailer,
+            limiter: RateLimiter::default(),
+        }))
+    }
+
+    pub fn argon2(&self) -> Argon2Settings {
+        Argon2Settings {
+            memory_kib: self.config.argon2_memory_kib,
+            iterations: self.config.argon2_iterations,
+            parallelism: self.config.argon2_parallelism,
+        }
+    }
+
+    /// Hash on the blocking pool so Argon2 never stalls the async workers.
+    pub async fn hash_password(&self, password: &str) -> String {
+        let (password, settings) = (password.to_owned(), self.argon2());
+        tokio::task::spawn_blocking(move || crate::crypto::hash_password(&password, settings))
+            .await
+            .expect("hashing task panicked")
+    }
+
+    /// Verify against `encoded`, or against a dummy hash when `None` (timing-safe login).
+    pub async fn verify_password(&self, password: &str, encoded: Option<&str>) -> crate::crypto::Verification {
+        let settings = self.argon2();
+        let (password, encoded) = (password.to_owned(), encoded.map(str::to_owned));
+        tokio::task::spawn_blocking(move || {
+            let hash = encoded
+                .as_deref()
+                .unwrap_or_else(|| crate::crypto::dummy_hash(settings));
+            crate::crypto::verify_password(&password, hash, settings)
+        })
+        .await
+        .expect("verification task panicked")
+    }
+}
+
+impl std::ops::Deref for AppState {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.0
+    }
+}

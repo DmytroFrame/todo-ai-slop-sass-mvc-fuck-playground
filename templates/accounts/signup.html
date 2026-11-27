@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Sign up · {{ SITE_NAME }}{% endblock %}
+{% block main_class %}narrow{% endblock %}
+
+{% block content %}
+<div class="card">
+  <h1>Create your account</h1>
+  <form method="post" novalidate>
+    {% csrf_token %}
+    {% include "_form.html" %}
+    <button class="btn btn-block">Sign up</button>
+  </form>
+  <p class="muted center">Already have an account? <a href="{% url 'accounts:login' %}">Log in</a></p>
+</div>
+{% endblock %}

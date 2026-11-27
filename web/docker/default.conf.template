@@ -1,0 +1,44 @@
+# Serves the SPA and proxies the API, so browser and API share one origin:
+# no CORS, and the SameSite=Strict session cookie works.
+# API_UPSTREAM selects the backend, e.g. api-rs:8080 or api-c:8080.
+
+server {
+    listen 80;
+    server_name _;
+    root /usr/share/nginx/html;
+    server_tokens off;
+    client_max_body_size 1m;
+
+    gzip on;
+    gzip_comp_level 6;
+    gzip_types text/css application/javascript application/json image/svg+xml;
+
+    location /api/ {
+        include /etc/nginx/snippets/security-headers.conf;
+        proxy_pass http://${API_UPSTREAM};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        # Overwrite (not append): the backend trusts the left-most address for rate limiting.
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+    }
+
+    location = /healthz {
+        proxy_pass http://${API_UPSTREAM};
+    }
+
+    # Hashed file names: cache forever.
+    location /assets/ {
+        include /etc/nginx/snippets/security-headers.conf;
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        try_files $uri =404;
+    }
+
+    # Client-side routes fall back to index.html, which must always be revalidated.
+    location / {
+        include /etc/nginx/snippets/security-headers.conf;
+        add_header Cache-Control "no-cache";
+        try_files $uri /index.html;
+    }
+}

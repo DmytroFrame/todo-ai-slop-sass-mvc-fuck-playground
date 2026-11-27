@@ -1,0 +1,8 @@
+# Build context is the repository root; only the web app and the API contract are needed.
+*
+!openapi/
+!web/
+web/node_modules
+web/dist
+web/playwright-report
+web/test-results

@@ -1,0 +1,622 @@
+openapi: 3.1.0
+info:
+  title: Taskly API
+  version: 1.0.0
+  description: |
+    Shared contract of the C (`c-api/`) and Rust (`rs-api/`) backends.
+    Both are verified against it by `c-api/tests/integration_test.py`;
+    the web client (`web/`) generates its TypeScript types from this file.
+
+    **Authentication**: `Authorization: Bearer <access_token>` (JWT, 15 min).
+    Personal API tokens (`tk_…`) work for `/todos` only.
+
+    **Browser sessions**: send `X-Session-Mode: cookie` on auth requests and the
+    refresh token travels in an httpOnly `SameSite=Strict` cookie
+    (`taskly_refresh`, path `/api/v1/auth`) instead of the JSON body.
+    Without the header the cookie is ignored (CSRF protection).
+
+    **Errors**: JSON `Error` objects. Request bodies with unknown fields are rejected.
+servers:
+  - url: /
+
+tags:
+  - name: auth
+  - name: account
+  - name: todos
+  - name: meta
+
+paths:
+  /healthz:
+    get:
+      tags: [meta]
+      operationId: healthz
+      responses:
+        "200": { description: Healthy, content: { application/json: { schema: { $ref: "#/components/schemas/Health" } } } }
+        "503": { description: Database unavailable, content: { application/json: { schema: { $ref: "#/components/schemas/Health" } } } }
+
+  /api/v1/plans:
+    get:
+      tags: [meta]
+      operationId: listPlans
+      responses:
+        "200":
+          description: Available plans
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [plans]
+                properties:
+                  plans: { type: array, items: { $ref: "#/components/schemas/Plan" } }
+
+  /api/v1/auth/signup:
+    post:
+      tags: [auth]
+      operationId: signup
+      description: Creates the account, sends a verification email and starts a session.
+      parameters: [{ $ref: "#/components/parameters/SessionMode" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string, minLength: 8 }
+                full_name: { type: string, maxLength: 150 }
+      responses:
+        "201": { $ref: "#/components/responses/Session" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "409": { $ref: "#/components/responses/ValidationError" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /api/v1/auth/login:
+    post:
+      tags: [auth]
+      operationId: login
+      parameters: [{ $ref: "#/components/parameters/SessionMode" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email, password]
+              properties:
+                email: { type: string }
+                password: { type: string }
+      responses:
+        "200": { $ref: "#/components/responses/Session" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "401": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /api/v1/auth/refresh:
+    post:
+      tags: [auth]
+      operationId: refreshSession
+      description: |
+        Rotates the refresh token (body field, or the session cookie in cookie mode).
+        Replaying a rotated token revokes every session of the user.
+      parameters: [{ $ref: "#/components/parameters/SessionMode" }]
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RefreshTokenBody" }
+      responses:
+        "200": { $ref: "#/components/responses/Session" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "401": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /api/v1/auth/logout:
+    post:
+      tags: [auth]
+      operationId: logout
+      parameters: [{ $ref: "#/components/parameters/SessionMode" }]
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RefreshTokenBody" }
+      responses:
+        "204": { description: Session ended (cookie expired in cookie mode) }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "401": { $ref: "#/components/responses/Error" }
+
+  /api/v1/auth/logout-all:
+    post:
+      tags: [auth]
+      operationId: logoutAll
+      security: [{ jwt: [] }]
+      parameters: [{ $ref: "#/components/parameters/SessionMode" }]
+      responses:
+        "204": { description: All sessions and access tokens revoked }
+        "401": { $ref: "#/components/responses/Error" }
+
+  /api/v1/auth/verify-email:
+    post:
+      tags: [auth]
+      operationId: verifyEmail
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TokenBody" }
+      responses:
+        "200":
+          description: Email confirmed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [user]
+                properties:
+                  user: { $ref: "#/components/schemas/User" }
+        "400": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /api/v1/auth/resend-verification:
+    post:
+      tags: [auth]
+      operationId: resendVerification
+      security: [{ jwt: [] }]
+      responses:
+        "202": { $ref: "#/components/responses/Detail" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /api/v1/auth/password-reset:
+    post:
+      tags: [auth]
+      operationId: requestPasswordReset
+      description: Always 202; never reveals whether the account exists.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email]
+              properties:
+                email: { type: string }
+      responses:
+        "202": { $ref: "#/components/responses/Detail" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /api/v1/auth/password-reset/confirm:
+    post:
+      tags: [auth]
+      operationId: confirmPasswordReset
+      description: Sets the new password, marks the email verified and ends all sessions.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [token, new_password]
+              properties:
+                token: { type: string }
+                new_password: { type: string, minLength: 8 }
+      responses:
+        "204": { description: Password changed }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /api/v1/me:
+    get:
+      tags: [account]
+      operationId: getMe
+      security: [{ jwt: [] }]
+      responses:
+        "200": { $ref: "#/components/responses/Me" }
+        "401": { $ref: "#/components/responses/Error" }
+    patch:
+      tags: [account]
+      operationId: updateMe
+      security: [{ jwt: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                full_name: { type: string, maxLength: 150 }
+      responses:
+        "200": { $ref: "#/components/responses/Me" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "401": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [account]
+      operationId: deleteMe
+      security: [{ jwt: [] }]
+      parameters: [{ $ref: "#/components/parameters/SessionMode" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [password]
+              properties:
+                password: { type: string }
+      responses:
+        "204": { description: Account and all its data deleted }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "401": { $ref: "#/components/responses/Error" }
+
+  /api/v1/me/password:
+    post:
+      tags: [account]
+      operationId: changePassword
+      description: Ends every other session and returns a fresh one.
+      security: [{ jwt: [] }]
+      parameters: [{ $ref: "#/components/parameters/SessionMode" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [current_password, new_password]
+              properties:
+                current_password: { type: string }
+                new_password: { type: string, minLength: 8 }
+      responses:
+        "200": { $ref: "#/components/responses/Session" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "401": { $ref: "#/components/responses/Error" }
+
+  /api/v1/me/plan:
+    put:
+      tags: [account]
+      operationId: changePlan
+      security: [{ jwt: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [plan]
+              properties:
+                plan: { $ref: "#/components/schemas/PlanCode" }
+      responses:
+        "200": { $ref: "#/components/responses/Me" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "401": { $ref: "#/components/responses/Error" }
+
+  /api/v1/me/tokens:
+    get:
+      tags: [account]
+      operationId: listApiTokens
+      security: [{ jwt: [] }]
+      responses:
+        "200":
+          description: Personal API tokens (without keys)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [results]
+                properties:
+                  results: { type: array, items: { $ref: "#/components/schemas/ApiToken" } }
+        "401": { $ref: "#/components/responses/Error" }
+    post:
+      tags: [account]
+      operationId: createApiToken
+      security: [{ jwt: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 100 }
+      responses:
+        "201":
+          description: Token created; `key` is shown only once
+          content: { application/json: { schema: { $ref: "#/components/schemas/ApiTokenCreated" } } }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+
+  /api/v1/me/tokens/{id}:
+    delete:
+      tags: [account]
+      operationId: revokeApiToken
+      security: [{ jwt: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Revoked }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /api/v1/todos:
+    get:
+      tags: [todos]
+      operationId: listTodos
+      security: [{ jwt: [] }, { apiToken: [] }]
+      parameters:
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/TodoStatus" } }
+        - { name: q, in: query, description: Case-insensitive substring of title or notes, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+      responses:
+        "200":
+          description: A page of tasks
+          content: { application/json: { schema: { $ref: "#/components/schemas/TodoPage" } } }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+    post:
+      tags: [todos]
+      operationId: createTodo
+      security: [{ jwt: [] }, { apiToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf: [{ $ref: "#/components/schemas/TodoWrite" }]
+              required: [title]
+      responses:
+        "201": { $ref: "#/components/responses/Todo" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+
+  /api/v1/todos/clear-completed:
+    post:
+      tags: [todos]
+      operationId: clearCompletedTodos
+      security: [{ jwt: [] }, { apiToken: [] }]
+      responses:
+        "200":
+          description: Number of deleted tasks
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted]
+                properties:
+                  deleted: { type: integer }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+
+  /api/v1/todos/{id}:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    get:
+      tags: [todos]
+      operationId: getTodo
+      security: [{ jwt: [] }, { apiToken: [] }]
+      responses:
+        "200": { $ref: "#/components/responses/Todo" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+    patch:
+      tags: [todos]
+      operationId: updateTodo
+      description: Changes only the fields sent.
+      security: [{ jwt: [] }, { apiToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TodoWrite" }
+      responses:
+        "200": { $ref: "#/components/responses/Todo" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [todos]
+      operationId: deleteTodo
+      security: [{ jwt: [] }, { apiToken: [] }]
+      responses:
+        "204": { description: Deleted }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+
+components:
+  securitySchemes:
+    jwt: { type: http, scheme: bearer, bearerFormat: JWT }
+    apiToken: { type: http, scheme: bearer, description: "Personal API token (tk_…)" }
+
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { type: integer, minimum: 1 }
+    SessionMode:
+      name: X-Session-Mode
+      in: header
+      description: "`cookie` = keep the refresh token in an httpOnly cookie (browsers)."
+      schema: { type: string, enum: [cookie] }
+
+  responses:
+    Session:
+      description: A session. `refresh_token` is absent in cookie mode.
+      content: { application/json: { schema: { $ref: "#/components/schemas/Session" } } }
+    Me:
+      description: The current user with plan and usage
+      content: { application/json: { schema: { $ref: "#/components/schemas/Me" } } }
+    Todo:
+      description: A task
+      content: { application/json: { schema: { $ref: "#/components/schemas/Todo" } } }
+    Detail:
+      description: Accepted
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [detail]
+            properties:
+              detail: { type: string }
+    Error:
+      description: Error
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    ValidationError:
+      description: Invalid input; see `fields`
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    RateLimited:
+      description: Too many requests; see the Retry-After header
+      headers:
+        Retry-After: { schema: { type: integer } }
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string, description: Human-readable message (English) }
+        code:
+          type: string
+          description: Machine-readable code
+          enum: [email_not_verified, plan_limit_reached, invalid_token, already_verified]
+        fields:
+          description: "Field errors (`{field: [messages]}`), or the list of unknown fields"
+          oneOf:
+            - type: object
+              additionalProperties: { type: array, items: { type: string } }
+            - type: array
+              items: { type: string }
+        allowed: { type: array, items: { type: string } }
+
+    Health:
+      type: object
+      required: [status, database]
+      properties:
+        status: { type: string, enum: [ok, degraded] }
+        database: { type: string, enum: [ok, unavailable] }
+
+    PlanCode: { type: string, enum: [free, pro] }
+    Plan:
+      type: object
+      required: [code, name, price_monthly, max_todos, max_api_tokens, features]
+      properties:
+        code: { $ref: "#/components/schemas/PlanCode" }
+        name: { type: string }
+        price_monthly: { type: integer }
+        max_todos: { type: [integer, "null"], description: null = unlimited }
+        max_api_tokens: { type: integer }
+        features: { type: array, items: { type: string } }
+
+    User:
+      type: object
+      required: [id, email, full_name, email_verified, plan, created_at]
+      properties:
+        id: { type: integer }
+        email: { type: string }
+        full_name: { type: string }
+        email_verified: { type: boolean }
+        plan: { $ref: "#/components/schemas/PlanCode" }
+        created_at: { type: string, format: date-time }
+
+    Me:
+      allOf:
+        - $ref: "#/components/schemas/User"
+        - type: object
+          required: [subscription, usage]
+          properties:
+            subscription: { $ref: "#/components/schemas/Plan" }
+            usage:
+              type: object
+              required: [todos, api_tokens]
+              properties:
+                todos: { type: integer }
+                api_tokens: { type: integer }
+
+    Session:
+      type: object
+      required: [access_token, token_type, expires_in, user]
+      properties:
+        access_token: { type: string }
+        token_type: { type: string, enum: [Bearer] }
+        expires_in: { type: integer, description: Seconds }
+        refresh_token: { type: string, description: Absent in cookie mode }
+        user: { $ref: "#/components/schemas/User" }
+
+    RefreshTokenBody:
+      type: object
+      additionalProperties: false
+      properties:
+        refresh_token: { type: string, description: Omit in cookie mode }
+
+    TokenBody:
+      type: object
+      additionalProperties: false
+      required: [token]
+      properties:
+        token: { type: string }
+
+    ApiToken:
+      type: object
+      required: [id, name, prefix, created_at, last_used_at]
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        prefix: { type: string }
+        created_at: { type: string, format: date-time }
+        last_used_at: { type: [string, "null"], format: date-time }
+    ApiTokenCreated:
+      allOf:
+        - $ref: "#/components/schemas/ApiToken"
+        - type: object
+          required: [key]
+          properties:
+            key: { type: string, description: Shown once; store it securely }
+
+    Priority: { type: string, enum: [low, medium, high] }
+    TodoStatus: { type: string, enum: [all, active, done, overdue], default: all }
+
+    Todo:
+      type: object
+      required: [id, title, notes, priority, due_date, is_done, completed_at, created_at, updated_at]
+      properties:
+        id: { type: integer }
+        title: { type: string }
+        notes: { type: string }
+        priority: { $ref: "#/components/schemas/Priority" }
+        due_date: { type: [string, "null"], format: date }
+        is_done: { type: boolean }
+        completed_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    TodoWrite:
+      type: object
+      additionalProperties: false
+      properties:
+        title: { type: string, minLength: 1, maxLength: 200 }
+        notes: { type: [string, "null"], maxLength: 10000 }
+        priority: { $ref: "#/components/schemas/Priority" }
+        due_date: { type: [string, "null"], format: date }
+        is_done: { type: boolean }
+
+    TodoPage:
+      type: object
+      required: [count, limit, offset, results]
+      properties:
+        count: { type: integer }
+        limit: { type: integer }
+        offset: { type: integer }
+        results: { type: array, items: { $ref: "#/components/schemas/Todo" } }

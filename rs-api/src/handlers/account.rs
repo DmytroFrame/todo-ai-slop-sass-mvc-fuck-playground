@@ -1,0 +1,268 @@
+//! Health, plans, profile, password, plan switching, API tokens, account deletion.
+//! Account endpoints require a JWT; personal API tokens can't manage the account.
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde_json::{Value, json};
+use sqlx::FromRow;
+
+use crate::crypto::{random_token, sha256_hex};
+use crate::error::{ApiError, ApiResult};
+use crate::extract::{Client, JsonBody, SessionUser};
+use crate::models::{User, issue_session};
+use crate::session::SessionMode;
+use crate::state::AppState;
+use crate::{plans, user_columns, validate};
+
+pub async fn healthz(State(state): State<AppState>) -> Response {
+    let ok = sqlx::query("SELECT 1").execute(&state.db).await.is_ok();
+    let status = if ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let body = json!({
+        "status": if ok { "ok" } else { "degraded" },
+        "database": if ok { "ok" } else { "unavailable" },
+    });
+    (status, Json(body)).into_response()
+}
+
+pub async fn plans() -> Json<Value> {
+    Json(json!({ "plans": plans::PLANS.iter().map(plans::Plan::to_json).collect::<Vec<_>>() }))
+}
+
+async fn me_json(state: &AppState, user: &User) -> ApiResult<Value> {
+    let (todos, tokens): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM todos WHERE owner_id = $1), \
+                (SELECT count(*) FROM api_tokens WHERE user_id = $1)",
+    )
+    .bind(user.id)
+    .fetch_one(&state.db)
+    .await?;
+    let mut body = user.to_json();
+    body["subscription"] = plans::get(&user.plan).to_json();
+    body["usage"] = json!({ "todos": todos, "api_tokens": tokens });
+    Ok(body)
+}
+
+async fn check_password(state: &AppState, user_id: i64, password: &str) -> ApiResult<bool> {
+    let hash: Option<String> = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(&state.db)
+        .await?;
+    Ok(match hash {
+        Some(h) => state.verify_password(password, Some(&h)).await.valid,
+        None => false,
+    })
+}
+
+/// GET /me
+pub async fn me(State(state): State<AppState>, SessionUser(user): SessionUser) -> ApiResult {
+    Ok(Json(me_json(&state, &user).await?).into_response())
+}
+
+/// PATCH /me {full_name}
+pub async fn me_update(State(state): State<AppState>, SessionUser(user): SessionUser, body: JsonBody) -> ApiResult {
+    body.allow(&["full_name"])?;
+    let user = match body.str("full_name")? {
+        None => user,
+        Some(name) if name.chars().count() > 150 => {
+            return Err(ApiError::field(
+                "full_name",
+                "Ensure this field has at most 150 characters.",
+            ));
+        }
+        Some(name) => {
+            sqlx::query_as(concat!(
+                "UPDATE users SET full_name = $2 WHERE id = $1 RETURNING ",
+                user_columns!()
+            ))
+            .bind(user.id)
+            .bind(name)
+            .fetch_one(&state.db)
+            .await?
+        }
+    };
+    Ok(Json(me_json(&state, &user).await?).into_response())
+}
+
+/// POST /me/password {current_password, new_password}: returns a fresh session.
+pub async fn me_password(
+    State(state): State<AppState>,
+    SessionUser(user): SessionUser,
+    client: Client,
+    mode: SessionMode,
+    body: JsonBody,
+) -> ApiResult {
+    body.allow(&["current_password", "new_password"])?;
+    let current = body.required_str("current_password")?;
+    let new_password = body.required_str("new_password")?;
+    if !check_password(&state, user.id, current).await? {
+        return Err(ApiError::field("current_password", "Incorrect password."));
+    }
+    validate::password(new_password, Some(&user.email)).map_err(|e| ApiError::field("new_password", e))?;
+
+    let hash = state.hash_password(new_password).await;
+    let mut tx = state.db.begin().await?;
+    sqlx::query("UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL")
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
+    let updated: User = sqlx::query_as(concat!(
+        "UPDATE users SET password_hash = $2, token_version = token_version + 1 WHERE id = $1 RETURNING ",
+        user_columns!()
+    ))
+    .bind(user.id)
+    .bind(hash)
+    .fetch_one(&mut *tx)
+    .await?;
+    let session = issue_session(&state, &mut *tx, &updated, &client.meta()).await?;
+    tx.commit().await?;
+    Ok(mode.respond(StatusCode::OK, session, &state.config))
+}
+
+/// DELETE /me {password}
+pub async fn me_delete(
+    State(state): State<AppState>,
+    SessionUser(user): SessionUser,
+    mode: SessionMode,
+    body: JsonBody,
+) -> ApiResult {
+    body.allow(&["password"])?;
+    let password = body.required_str("password")?;
+    if !check_password(&state, user.id, password).await? {
+        return Err(ApiError::field("password", "Incorrect password."));
+    }
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user.id)
+        .execute(&state.db)
+        .await?;
+    Ok(mode.clear(StatusCode::NO_CONTENT.into_response(), &state.config))
+}
+
+/// PUT /me/plan {plan} — manual switch until a payment provider is wired in.
+pub async fn me_plan(State(state): State<AppState>, SessionUser(user): SessionUser, body: JsonBody) -> ApiResult {
+    body.allow(&["plan"])?;
+    let code = body.required_str("plan")?;
+    if plans::find(code).is_none() {
+        return Err(ApiError::field("plan", "Unknown plan."));
+    }
+    let updated: User = sqlx::query_as(concat!(
+        "UPDATE users SET plan = $2 WHERE id = $1 RETURNING ",
+        user_columns!()
+    ))
+    .bind(user.id)
+    .bind(code)
+    .fetch_one(&state.db)
+    .await?;
+    Ok(Json(me_json(&state, &updated).await?).into_response())
+}
+
+macro_rules! token_columns {
+    () => {
+        "id, name, key_prefix, \
+         to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at, \
+         to_char(last_used_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS last_used_at"
+    };
+}
+
+#[derive(FromRow)]
+struct TokenRow {
+    id: i64,
+    name: String,
+    key_prefix: String,
+    created_at: String,
+    last_used_at: Option<String>,
+}
+
+impl TokenRow {
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "prefix": self.key_prefix,
+            "created_at": self.created_at,
+            "last_used_at": self.last_used_at,
+        })
+    }
+}
+
+/// GET /me/tokens
+pub async fn tokens_list(State(state): State<AppState>, SessionUser(user): SessionUser) -> ApiResult {
+    let rows: Vec<TokenRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        token_columns!(),
+        " FROM api_tokens WHERE user_id = $1 ORDER BY created_at DESC, id DESC"
+    ))
+    .bind(user.id)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(json!({ "results": rows.iter().map(TokenRow::to_json).collect::<Vec<_>>() })).into_response())
+}
+
+/// POST /me/tokens {name}: the raw key is returned once and never stored.
+pub async fn tokens_create(State(state): State<AppState>, SessionUser(user): SessionUser, body: JsonBody) -> ApiResult {
+    body.allow(&["name"])?;
+    let name = body.required_str("name")?.trim();
+    if name.is_empty() || name.chars().count() > 100 {
+        return Err(ApiError::field("name", "Name must be 1-100 characters."));
+    }
+    let plan = plans::get(&user.plan);
+
+    let mut tx = state.db.begin().await?;
+    // Lock the user row so concurrent requests can't exceed the plan limit.
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM api_tokens WHERE user_id = $1")
+        .bind(user.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if count >= plan.max_api_tokens {
+        let message = format!(
+            "Your {} plan allows up to {} API token(s). Upgrade for more.",
+            plan.name, plan.max_api_tokens
+        );
+        return Err(ApiError::code(StatusCode::FORBIDDEN, "plan_limit_reached", &message));
+    }
+
+    let raw = random_token("tk_");
+    let row: TokenRow = sqlx::query_as(concat!(
+        "INSERT INTO api_tokens(user_id, name, key_hash, key_prefix) VALUES ($1, $2, $3, $4) RETURNING ",
+        token_columns!()
+    ))
+    .bind(user.id)
+    .bind(name)
+    .bind(sha256_hex(&raw))
+    .bind(&raw[..10])
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let mut body = row.to_json();
+    body["key"] = Value::String(raw);
+    Ok((StatusCode::CREATED, Json(body)).into_response())
+}
+
+/// DELETE /me/tokens/{id}
+pub async fn tokens_delete(
+    State(state): State<AppState>,
+    SessionUser(user): SessionUser,
+    Path(id): Path<String>,
+) -> ApiResult {
+    let id: i64 = id.parse().ok().filter(|v| *v > 0).ok_or_else(ApiError::not_found)?;
+    let result = sqlx::query("DELETE FROM api_tokens WHERE id = $1 AND user_id = $2")
+        .bind(id)
+        .bind(user.id)
+        .execute(&state.db)
+        .await?;
+    if result.rows_affected() == 1 {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    } else {
+        Err(ApiError::not_found())
+    }
+}

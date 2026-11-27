@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Confirm your email · {{ SITE_NAME }}{% endblock %}
+{% block main_class %}narrow{% endblock %}
+
+{% block content %}
+<div class="card center">
+  <h1>Check your inbox</h1>
+  <p>We sent a confirmation link to <strong>{{ user.email }}</strong>.<br>
+     Click it to activate your account.</p>
+  <form method="post">
+    {% csrf_token %}
+    <button class="btn btn-secondary">Resend email</button>
+  </form>
+</div>
+{% endblock %}

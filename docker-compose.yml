@@ -1,0 +1,76 @@
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: taskly
+      POSTGRES_USER: taskly
+      POSTGRES_PASSWORD: taskly
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U taskly -d taskly"]
+      interval: 3s
+      retries: 10
+
+  web:
+    build: .
+    command: sh -c "python manage.py migrate && python manage.py runserver 0.0.0.0:8000"
+    env_file: .env
+    environment:
+      POSTGRES_HOST: db
+    ports:
+      - "8000:8000"
+    volumes:
+      - .:/app
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api-c:
+    build: ./c-api
+    environment:
+      DEBUG: "1"
+      TRUST_PROXY: "1"  # behind the ui service's nginx, which sets X-Forwarded-For
+      DATABASE_URL: postgresql://taskly:taskly@db:5432/taskly_c
+      APP_URL: http://localhost:3000
+      CORS_ALLOW_ORIGIN: http://localhost:3000
+      EMAIL_BACKEND: console
+    ports:
+      - "8080:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api-rs:
+    build: ./rs-api
+    environment:
+      DEBUG: "1"
+      TRUST_PROXY: "1"  # behind the ui service's nginx, which sets X-Forwarded-For
+      DATABASE_URL: postgresql://taskly:taskly@db:5432/taskly_rs
+      APP_URL: http://localhost:3000
+      CORS_ALLOW_ORIGIN: http://localhost:3000
+      EMAIL_BACKEND: console
+    ports:
+      - "8081:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # Web app (SolidJS) + nginx. One origin for the UI and the API.
+  # Switch backends with API_UPSTREAM: api-rs:8080 or api-c:8080.
+  ui:
+    build:
+      context: .
+      dockerfile: web/Dockerfile
+    environment:
+      API_UPSTREAM: api-rs:8080
+    ports:
+      - "3000:80"
+    depends_on:
+      - api-rs
+
+volumes:
+  pgdata:

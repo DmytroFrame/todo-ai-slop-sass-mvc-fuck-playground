@@ -1,0 +1,9 @@
+Hi {{ user.get_short_name }},
+
+Thanks for signing up for {{ site_name }}! Please confirm your email address:
+
+{{ verify_url }}
+
+If you didn't create an account, you can ignore this email.
+
+— The {{ site_name }} team

@@ -1,0 +1,331 @@
+/*
+ * Profile, password change, plan switching, API tokens and account deletion.
+ * All endpoints require a JWT access token (personal API tokens can't manage the account).
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "config.h"
+#include "crypto.h"
+#include "db.h"
+#include "handlers.h"
+#include "plans.h"
+#include "util.h"
+#include "validate.h"
+
+static void user_id_str(const ctx_t *ctx, char out[24]) {
+    snprintf(out, 24, "%lld", (long long)ctx->user.id);
+}
+
+static long long count_rows(ctx_t *ctx, const char *sql) {
+    char uid[24];
+    user_id_str(ctx, uid);
+    const char *params[] = {uid};
+    PGresult *r = db_query(ctx->db, sql, 1, params);
+    if (!r) return -1;
+    long long n = db_int(r, 0, "n");
+    PQclear(r);
+    return n;
+}
+
+/* Verify the current password of the authenticated user. */
+static bool check_password(ctx_t *ctx, const char *password) {
+    char uid[24];
+    user_id_str(ctx, uid);
+    const char *params[] = {uid};
+    PGresult *r = db_query(ctx->db, "SELECT password_hash FROM users WHERE id = $1", 1, params);
+    if (!r) return false;
+    bool ok = PQntuples(r) == 1 && password_verify(password, db_str(r, 0, "password_hash"));
+    PQclear(r);
+    return ok;
+}
+
+void h_healthz(ctx_t *ctx) {
+    PGresult *r = db_query(ctx->db, "SELECT 1", 0, NULL);
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "status", r ? "ok" : "degraded");
+    cJSON_AddStringToObject(o, "database", r ? "ok" : "unavailable");
+    if (r) PQclear(r);
+    respond_json(ctx, r ? 200 : 503, o);
+}
+
+void h_plans(ctx_t *ctx) {
+    cJSON *arr = cJSON_CreateArray();
+    for (int i = 0; i < PLAN_COUNT; i++) cJSON_AddItemToArray(arr, plan_to_json(&PLANS[i]));
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddItemToObject(o, "plans", arr);
+    respond_json(ctx, 200, o);
+}
+
+static void respond_me(ctx_t *ctx, const user_t *user) {
+    long long todos = count_rows(ctx, "SELECT count(*) AS n FROM todos WHERE owner_id = $1");
+    long long tokens = count_rows(ctx, "SELECT count(*) AS n FROM api_tokens WHERE user_id = $1");
+    if (todos < 0 || tokens < 0) {
+        respond_server_error(ctx);
+        return;
+    }
+    cJSON *o = user_to_json(user);
+    cJSON_AddItemToObject(o, "subscription", plan_to_json(plan_get(user->plan)));
+    cJSON *usage = cJSON_AddObjectToObject(o, "usage");
+    cJSON_AddNumberToObject(usage, "todos", (double)todos);
+    cJSON_AddNumberToObject(usage, "api_tokens", (double)tokens);
+    respond_json(ctx, 200, o);
+}
+
+/* GET /me */
+void h_me(ctx_t *ctx) {
+    respond_me(ctx, &ctx->user);
+}
+
+/* PATCH /me {full_name} */
+void h_me_update(ctx_t *ctx) {
+    static const char *const allowed[] = {"full_name", NULL};
+    cJSON *body = read_json_body(ctx, allowed);
+    if (!body) return;
+    const char *full_name;
+    if (json_string_field(ctx, body, "full_name", false, &full_name)) {
+        if (full_name && utf8_length(full_name) > 150) {
+            respond_field_error(ctx, "full_name", "Ensure this field has at most 150 characters.");
+        } else {
+            user_t updated = {0};
+            PGresult *r = NULL;
+            if (full_name) {
+                char uid[24];
+                user_id_str(ctx, uid);
+                const char *params[] = {uid, full_name};
+                r = db_query(ctx->db,
+                             "UPDATE users SET full_name = $2 WHERE id = $1 RETURNING " USER_COLUMNS,
+                             2, params);
+            }
+            if (!full_name) {
+                respond_me(ctx, &ctx->user);
+            } else if (r && user_from_row(r, 0, &updated)) {
+                respond_me(ctx, &updated);
+                user_free(&updated);
+            } else {
+                respond_server_error(ctx);
+            }
+            if (r) PQclear(r);
+        }
+    }
+    cJSON_Delete(body);
+}
+
+/* POST /me/password {current_password, new_password}: returns a fresh session. */
+void h_me_password(ctx_t *ctx) {
+    static const char *const allowed[] = {"current_password", "new_password", NULL};
+    cJSON *body = read_json_body(ctx, allowed);
+    if (!body) return;
+    const char *current, *new_password;
+    if (!json_string_field(ctx, body, "current_password", true, &current) ||
+        !json_string_field(ctx, body, "new_password", true, &new_password)) {
+        cJSON_Delete(body);
+        return;
+    }
+
+    const char *err;
+    if (!check_password(ctx, current)) {
+        respond_field_error(ctx, "current_password", "Incorrect password.");
+    } else if ((err = validate_password(new_password, ctx->user.email))) {
+        respond_field_error(ctx, "new_password", err);
+    } else {
+        char uid[24];
+        user_id_str(ctx, uid);
+        char *hash = password_hash(new_password, g_config.password_iterations);
+        const char *params[] = {uid, hash};
+        PGresult *r = NULL;
+        bool ok = db_begin(ctx->db) &&
+                  db_exec(ctx->db,
+                          "UPDATE refresh_tokens SET revoked_at = now() "
+                          "WHERE user_id = $1 AND revoked_at IS NULL",
+                          1, params) &&
+                  (r = db_query(ctx->db,
+                                "UPDATE users SET password_hash = $2, token_version = token_version + 1 "
+                                "WHERE id = $1 RETURNING " USER_COLUMNS,
+                                2, params)) != NULL;
+        free(hash);
+        user_t updated = {0};
+        cJSON *session = NULL;
+        if (ok && user_from_row(r, 0, &updated)) session = session_issue(ctx, &updated);
+        if (session && db_commit(ctx->db)) {
+            respond_json(ctx, 200, session);
+        } else {
+            cJSON_Delete(session);
+            db_rollback(ctx->db);
+            respond_server_error(ctx);
+        }
+        if (updated.email) user_free(&updated);
+        if (r) PQclear(r);
+    }
+    cJSON_Delete(body);
+}
+
+/* DELETE /me {password} */
+void h_me_delete(ctx_t *ctx) {
+    static const char *const allowed[] = {"password", NULL};
+    cJSON *body = read_json_body(ctx, allowed);
+    if (!body) return;
+    const char *password;
+    if (json_string_field(ctx, body, "password", true, &password)) {
+        if (!check_password(ctx, password)) {
+            respond_field_error(ctx, "password", "Incorrect password.");
+        } else {
+            char uid[24];
+            user_id_str(ctx, uid);
+            const char *params[] = {uid};
+            if (db_exec(ctx->db, "DELETE FROM users WHERE id = $1", 1, params)) {
+                session_cookie_clear(ctx);
+                respond_no_content(ctx);
+            } else {
+                respond_server_error(ctx);
+            }
+        }
+    }
+    cJSON_Delete(body);
+}
+
+/* PUT /me/plan {plan} — manual switch until a payment provider is wired in. */
+void h_me_plan(ctx_t *ctx) {
+    static const char *const allowed[] = {"plan", NULL};
+    cJSON *body = read_json_body(ctx, allowed);
+    if (!body) return;
+    const char *code;
+    if (json_string_field(ctx, body, "plan", true, &code)) {
+        if (!plan_find(code)) {
+            respond_field_error(ctx, "plan", "Unknown plan.");
+        } else {
+            char uid[24];
+            user_id_str(ctx, uid);
+            const char *params[] = {uid, code};
+            PGresult *r = db_query(ctx->db,
+                                   "UPDATE users SET plan = $2 WHERE id = $1 RETURNING " USER_COLUMNS,
+                                   2, params);
+            user_t updated = {0};
+            if (r && user_from_row(r, 0, &updated)) {
+                respond_me(ctx, &updated);
+                user_free(&updated);
+            } else {
+                respond_server_error(ctx);
+            }
+            if (r) PQclear(r);
+        }
+    }
+    cJSON_Delete(body);
+}
+
+static cJSON *token_row_to_json(const PGresult *r, int row) {
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddNumberToObject(o, "id", (double)db_int(r, row, "id"));
+    cJSON_AddStringToObject(o, "name", db_str(r, row, "name"));
+    cJSON_AddStringToObject(o, "prefix", db_str(r, row, "key_prefix"));
+    cJSON_AddStringToObject(o, "created_at", db_str(r, row, "created_at"));
+    const char *used = db_str(r, row, "last_used_at");
+    if (used) cJSON_AddStringToObject(o, "last_used_at", used);
+    else cJSON_AddNullToObject(o, "last_used_at");
+    return o;
+}
+
+#define TOKEN_COLUMNS                                                                     \
+    "id, name, key_prefix, "                                                              \
+    "to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at, " \
+    "to_char(last_used_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS last_used_at"
+
+/* GET /me/tokens */
+void h_tokens_list(ctx_t *ctx) {
+    char uid[24];
+    user_id_str(ctx, uid);
+    const char *params[] = {uid};
+    PGresult *r = db_query(ctx->db,
+                           "SELECT " TOKEN_COLUMNS " FROM api_tokens WHERE user_id = $1 ORDER BY created_at DESC, id DESC",
+                           1, params);
+    if (!r) {
+        respond_server_error(ctx);
+        return;
+    }
+    cJSON *arr = cJSON_CreateArray();
+    for (int i = 0; i < PQntuples(r); i++) cJSON_AddItemToArray(arr, token_row_to_json(r, i));
+    PQclear(r);
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddItemToObject(o, "results", arr);
+    respond_json(ctx, 200, o);
+}
+
+/* POST /me/tokens {name}: the raw key is returned once and never stored. */
+void h_tokens_create(ctx_t *ctx) {
+    static const char *const allowed[] = {"name", NULL};
+    cJSON *body = read_json_body(ctx, allowed);
+    if (!body) return;
+    const char *name;
+    if (!json_string_field(ctx, body, "name", true, &name)) {
+        cJSON_Delete(body);
+        return;
+    }
+    char *trimmed_copy = xstrdup(name);
+    char *trimmed = str_trim(trimmed_copy);
+    const plan_t *plan = plan_get(ctx->user.plan);
+
+    if (!*trimmed || utf8_length(trimmed) > 100) {
+        respond_field_error(ctx, "name", "Name must be 1-100 characters.");
+    } else {
+        char uid[24];
+        user_id_str(ctx, uid);
+        const char *lock_params[] = {uid};
+        /* Lock the user row so concurrent requests can't exceed the plan limit. */
+        bool locked = db_begin(ctx->db) &&
+                      db_exec(ctx->db, "SELECT 1 FROM users WHERE id = $1 FOR UPDATE", 1, lock_params);
+        long long count = locked ? count_rows(ctx, "SELECT count(*) AS n FROM api_tokens WHERE user_id = $1") : -1;
+        if (count < 0) {
+            respond_server_error(ctx);
+        } else if (count >= plan->max_api_tokens) {
+            char *msg = xasprintf("Your %s plan allows up to %d API token(s). Upgrade for more.",
+                                  plan->name, plan->max_api_tokens);
+            respond_error_code(ctx, 403, "plan_limit_reached", msg);
+            free(msg);
+        } else {
+            char *raw = crypto_random_token("tk_", 32);
+            char hash[65], prefix[11];
+            crypto_sha256_hex(raw, hash);
+            snprintf(prefix, sizeof prefix, "%.10s", raw);
+            const char *params[] = {uid, trimmed, hash, prefix};
+            PGresult *r = db_query(ctx->db,
+                                   "INSERT INTO api_tokens(user_id, name, key_hash, key_prefix) "
+                                   "VALUES ($1, $2, $3, $4) RETURNING " TOKEN_COLUMNS,
+                                   4, params);
+            if (r && db_commit(ctx->db)) {
+                cJSON *o = token_row_to_json(r, 0);
+                cJSON_AddStringToObject(o, "key", raw);
+                respond_json(ctx, 201, o);
+            } else {
+                respond_server_error(ctx);
+            }
+            if (r) PQclear(r);
+            free(raw);
+        }
+        if (PQtransactionStatus(ctx->db) != PQTRANS_IDLE) db_rollback(ctx->db);
+    }
+    free(trimmed_copy);
+    cJSON_Delete(body);
+}
+
+/* DELETE /me/tokens/:id */
+void h_tokens_delete(ctx_t *ctx) {
+    int64_t id;
+    if (!parse_int64(http_path_param(ctx->req, "id"), &id) || id <= 0) {
+        respond_error(ctx, 404, "Not found.");
+        return;
+    }
+    char uid[24], ids[24];
+    user_id_str(ctx, uid);
+    snprintf(ids, sizeof ids, "%lld", (long long)id);
+    const char *params[] = {ids, uid};
+    PGresult *r = db_query(ctx->db, "DELETE FROM api_tokens WHERE id = $1 AND user_id = $2", 2, params);
+    if (!r) {
+        respond_server_error(ctx);
+        return;
+    }
+    bool deleted = strcmp(PQcmdTuples(r), "1") == 0;
+    PQclear(r);
+    if (deleted) respond_no_content(ctx);
+    else respond_error(ctx, 404, "Not found.");
+}

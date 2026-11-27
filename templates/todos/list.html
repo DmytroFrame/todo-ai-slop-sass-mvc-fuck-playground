@@ -1,0 +1,78 @@
+{% extends "base.html" %}
+{% block title %}Tasks · {{ SITE_NAME }}{% endblock %}
+
+{% block content %}
+<div class="page-head">
+  <h1>Tasks</h1>
+  <div class="usage">
+    {{ usage }}{% if plan.max_todos %} / {{ plan.max_todos }}{% endif %} tasks
+    {% if plan.max_todos and usage >= plan.max_todos %}
+      · <a href="{% url 'accounts:billing' %}">Upgrade</a>
+    {% endif %}
+  </div>
+</div>
+
+<form method="post" action="{% url 'todos:quick_add' %}" class="row quick-add">
+  {% csrf_token %}
+  {{ form.title }}
+  <button class="btn">Add</button>
+  <a class="btn btn-secondary" href="{% url 'todos:create' %}">Detailed…</a>
+</form>
+
+<div class="toolbar">
+  <nav class="tabs">
+    {% for name, count in counts.items %}
+      <a href="?status={{ name }}{% if query %}&q={{ query|urlencode }}{% endif %}"
+         class="{% if name == status %}active{% endif %}">{{ name|capfirst }} <span>{{ count }}</span></a>
+    {% endfor %}
+  </nav>
+  <form method="get" class="row">
+    <input type="hidden" name="status" value="{{ status }}">
+    <input type="search" name="q" value="{{ query }}" placeholder="Search…">
+  </form>
+</div>
+
+{% if page.object_list %}
+  <ul class="todos">
+    {% for todo in page.object_list %}
+      <li class="todo{% if todo.is_done %} done{% endif %}{% if todo.is_overdue %} overdue{% endif %}">
+        <form method="post" action="{% url 'todos:toggle' todo.pk %}" class="inline">
+          {% csrf_token %}
+          <input type="hidden" name="next" value="{{ request.get_full_path }}">
+          <button class="check" title="Toggle">{% if todo.is_done %}✓{% endif %}</button>
+        </form>
+        <div class="todo-body">
+          <a class="todo-title" href="{% url 'todos:edit' todo.pk %}">{{ todo.title }}</a>
+          <div class="todo-meta">
+            <span class="prio prio-{{ todo.priority }}">{{ todo.get_priority_display }}</span>
+            {% if todo.due_date %}<span>Due {{ todo.due_date|date:"M j" }}</span>{% endif %}
+            {% if todo.notes %}<span class="muted">{{ todo.notes|truncatechars:80 }}</span>{% endif %}
+          </div>
+        </div>
+        <form method="post" action="{% url 'todos:delete' todo.pk %}" class="inline">
+          {% csrf_token %}
+          <input type="hidden" name="next" value="{{ request.get_full_path }}">
+          <button class="link danger" title="Delete">✕</button>
+        </form>
+      </li>
+    {% endfor %}
+  </ul>
+
+  {% if page.has_other_pages %}
+    <nav class="pagination">
+      {% if page.has_previous %}<a href="?status={{ status }}&q={{ query|urlencode }}&page={{ page.previous_page_number }}">← Prev</a>{% endif %}
+      <span>Page {{ page.number }} of {{ page.paginator.num_pages }}</span>
+      {% if page.has_next %}<a href="?status={{ status }}&q={{ query|urlencode }}&page={{ page.next_page_number }}">Next →</a>{% endif %}
+    </nav>
+  {% endif %}
+{% else %}
+  <p class="empty">Nothing here{% if query %} for “{{ query }}”{% endif %}.</p>
+{% endif %}
+
+{% if counts.done %}
+  <form method="post" action="{% url 'todos:clear_completed' %}" class="right">
+    {% csrf_token %}
+    <button class="link muted">Clear {{ counts.done }} completed</button>
+  </form>
+{% endif %}
+{% endblock %}

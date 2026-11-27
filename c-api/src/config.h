@@ -1,0 +1,42 @@
+#ifndef TASKLY_CONFIG_H
+#define TASKLY_CONFIG_H
+
+#include <stdbool.h>
+
+typedef struct {
+    bool debug;
+    char *host;
+    int port;
+    int workers;
+    int max_body_bytes;
+    int idle_timeout_sec;
+    bool trust_proxy;           /* use X-Forwarded-For for client IP */
+    char *cors_allow_origin;    /* NULL disables CORS headers */
+
+    char *database_url;         /* libpq connection string or URI */
+
+    char *jwt_secret;
+    int access_token_ttl;       /* seconds */
+    int refresh_token_ttl;      /* seconds */
+    int password_iterations;    /* PBKDF2-SHA256 rounds */
+
+    char *app_url;              /* frontend URL used in email links */
+    char *site_name;
+
+    char *email_backend;        /* "console" or "smtp" */
+    char *smtp_url;             /* e.g. smtp://smtp.example.com:587 */
+    char *smtp_user;
+    char *smtp_password;
+    bool smtp_tls;
+    char *email_from;           /* bare address, e.g. noreply@example.com */
+
+    int auth_rate_limit;        /* requests per minute per IP on auth endpoints */
+    bool cookie_secure;         /* Secure flag on the refresh-token cookie */
+} config_t;
+
+extern config_t g_config;
+
+/* Load configuration from environment; returns false and logs on error. */
+bool config_load(void);
+
+#endif

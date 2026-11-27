@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block title %}Settings · {{ SITE_NAME }}{% endblock %}
+
+{% block content %}
+<h1>Settings</h1>
+
+<section class="card">
+  <h2>Profile</h2>
+  <p class="muted">Email: <strong>{{ user.email }}</strong>
+    {% if user.email_verified %}<span class="badge badge-ok">verified</span>{% else %}<span class="badge">unverified</span>{% endif %}
+  </p>
+  <form method="post" novalidate>
+    {% csrf_token %}
+    {% include "_form.html" with form=profile_form %}
+    <button class="btn">Save</button>
+    <a class="btn btn-secondary" href="{% url 'accounts:password_change' %}">Change password</a>
+  </form>
+</section>
+
+<section class="card">
+  <h2>API tokens</h2>
+  <p class="muted">Use tokens to access the REST API: <code>Authorization: Bearer &lt;token&gt;</code>.
+    Your plan allows {{ user.subscription.max_api_tokens }} token(s).</p>
+
+  {% if new_token %}
+    <div class="message message-success">
+      Your new token — copy it now, it won't be shown again:<br>
+      <code class="token">{{ new_token }}</code>
+    </div>
+  {% endif %}
+
+  {% if tokens %}
+    <div class="table-wrap"><table class="table">
+      <thead><tr><th>Name</th><th>Token</th><th>Created</th><th>Last used</th><th></th></tr></thead>
+      <tbody>
+        {% for token in tokens %}
+          <tr>
+            <td>{{ token.name }}</td>
+            <td><code>{{ token.key_prefix }}…</code></td>
+            <td>{{ token.created_at|date:"M j, Y" }}</td>
+            <td>{{ token.last_used_at|date:"M j, Y H:i"|default:"never" }}</td>
+            <td>
+              <form method="post" action="{% url 'accounts:token_revoke' token.pk %}" class="inline">
+                {% csrf_token %}
+                <button class="btn btn-sm btn-danger">Revoke</button>
+              </form>
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table></div>
+  {% endif %}
+
+  <form method="post" action="{% url 'accounts:token_create' %}" class="row">
+    {% csrf_token %}
+    {{ token_form.name }}
+    <button class="btn">Create token</button>
+  </form>
+</section>
+
+<section class="card danger-zone">
+  <h2>Delete account</h2>
+  <p class="muted">This permanently deletes your account and all your tasks.</p>
+  <form method="post" action="{% url 'accounts:delete_account' %}" class="row">
+    {% csrf_token %}
+    {{ delete_form.password }}
+    <button class="btn btn-danger">Delete my account</button>
+  </form>
+</section>
+{% endblock %}
