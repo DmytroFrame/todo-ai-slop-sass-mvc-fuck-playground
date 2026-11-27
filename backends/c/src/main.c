@@ -1,4 +1,7 @@
 #include <curl/curl.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +45,14 @@ static int make_admin(const char *email_in) {
 }
 
 int main(int argc, char **argv) {
+#ifdef __GLIBC__
+    /* Argon2 allocates ARGON2_MEMORY_KIB per hash. glibc's default raises the mmap
+     * threshold after the first such block is freed, so later ones come from the
+     * per-thread arenas and stay resident: with many worker threads that is up to
+     * one Argon2 block per arena (OOM under a 1 GiB limit in the load test). A fixed
+     * threshold keeps large blocks on mmap, returned to the OS on free. */
+    mallopt(M_MMAP_THRESHOLD, 1024 * 1024);
+#endif
     const char *cmd = argc > 1 ? argv[1] : "serve";
     bool serve = strcmp(cmd, "serve") == 0;
     bool migrate = strcmp(cmd, "migrate") == 0;
