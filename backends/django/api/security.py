@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import threading
 import time
 
 from argon2 import PasswordHasher, Type
@@ -30,11 +31,18 @@ def _hasher():
     )
 
 
+@functools.cache
+def _hash_slots():
+    """Bounds concurrent Argon2 runs: each allocates ARGON2_MEMORY_KIB."""
+    return threading.BoundedSemaphore(settings.TASKLY["HASH_CONCURRENCY"])
+
+
 def hash_password(password):
     """Argon2id PHC string: $argon2id$v=19$m=…,t=…,p=…$salt$hash"""
     started = time.perf_counter()
     try:
-        return _hasher().hash(password)
+        with _hash_slots():
+            return _hasher().hash(password)
     finally:
         timing.add_hash(time.perf_counter() - started)
 
@@ -55,7 +63,8 @@ def verify_password(password, encoded):
     """Returns (valid, needs_rehash)."""
     started = time.perf_counter()
     try:
-        return _verify(password, encoded)
+        with _hash_slots():
+            return _verify(password, encoded)
     finally:
         timing.add_hash(time.perf_counter() - started)
 

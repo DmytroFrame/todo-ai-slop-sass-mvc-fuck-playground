@@ -8,6 +8,8 @@ pub struct Config {
     pub host: String,
     pub port: u16,
     pub workers: usize,
+    /// DB_POOL_SIZE, defaults to WORKERS.
+    pub db_pool_size: u32,
     pub max_body_bytes: usize,
     pub idle_timeout_secs: u64,
     pub trust_proxy: bool,
@@ -20,6 +22,8 @@ pub struct Config {
     pub argon2_memory_kib: u32,
     pub argon2_iterations: u32,
     pub argon2_parallelism: u32,
+    /// HASH_CONCURRENCY: hashes computed at once (each uses argon2_memory_kib).
+    pub hash_concurrency: usize,
 
     pub app_url: String,
     pub site_name: String,
@@ -106,11 +110,14 @@ impl Config {
             errors.push("SMTP_URL is required when EMAIL_BACKEND=smtp".into());
         }
 
+        let workers = var_num("WORKERS", 16, 1, 4096, &mut errors);
+        let db_pool_size = var_num("DB_POOL_SIZE", workers as u32, 1, 1024, &mut errors);
         let config = Config {
             debug,
             host: var_or("HOST", "0.0.0.0"),
             port: var_num("PORT", 8080, 1, 65535, &mut errors),
-            workers: var_num("WORKERS", 16, 1, 1024, &mut errors),
+            workers,
+            db_pool_size,
             max_body_bytes: var_num("MAX_BODY_BYTES", 1024 * 1024, 1024, 64 * 1024 * 1024, &mut errors),
             idle_timeout_secs: var_num("IDLE_TIMEOUT", 10, 1, 3600, &mut errors),
             trust_proxy: var_bool("TRUST_PROXY", false),
@@ -121,6 +128,13 @@ impl Config {
             argon2_memory_kib: var_num("ARGON2_MEMORY_KIB", 19 * 1024, 8, 4 * 1024 * 1024, &mut errors),
             argon2_iterations: var_num("ARGON2_ITERATIONS", 2, 1, 100, &mut errors),
             argon2_parallelism: var_num("ARGON2_PARALLELISM", 1, 1, 64, &mut errors),
+            hash_concurrency: var_num(
+                "HASH_CONCURRENCY",
+                std::thread::available_parallelism().map_or(1, |n| n.get()),
+                1,
+                1024,
+                &mut errors,
+            ),
             app_url: var_or("APP_URL", "http://localhost:3000")
                 .trim_end_matches('/')
                 .to_owned(),

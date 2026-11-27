@@ -8,10 +8,12 @@
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "config.h"
 #include "db.h"
 #include "util.h"
 
@@ -224,11 +226,36 @@ static bool phc_parse(const char *encoded, phc_t *out) {
     return ok;
 }
 
+/* Each Argon2 computation allocates memory_kib; with one thread per connection an
+ * unbounded number could run at once, so at most HASH_CONCURRENCY do. Waiting for a
+ * slot counts as hashing time in Server-Timing. */
+static struct {
+    pthread_mutex_t mutex;
+    pthread_cond_t freed;
+    int busy;
+} hash_slots = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0};
+
+static void hash_slot_acquire(void) {
+    pthread_mutex_lock(&hash_slots.mutex);
+    while (hash_slots.busy >= g_config.hash_concurrency) pthread_cond_wait(&hash_slots.freed, &hash_slots.mutex);
+    hash_slots.busy++;
+    pthread_mutex_unlock(&hash_slots.mutex);
+}
+
+static void hash_slot_release(void) {
+    pthread_mutex_lock(&hash_slots.mutex);
+    hash_slots.busy--;
+    pthread_cond_signal(&hash_slots.freed);
+    pthread_mutex_unlock(&hash_slots.mutex);
+}
+
 char *password_hash(const char *password, const argon2_params_t *params) {
     unsigned char salt[ARGON2_SALT_LEN], hash[ARGON2_HASH_LEN];
     crypto_random(salt, sizeof salt);
     double started = now_monotonic_ms();
+    hash_slot_acquire();
     bool derived = argon2id_raw(password, salt, sizeof salt, params, hash, sizeof hash);
+    hash_slot_release();
     g_timing.hash_ms += now_monotonic_ms() - started;
     if (!derived) return NULL;
     char *salt_b64 = b64_nopad(salt, sizeof salt);
@@ -244,7 +271,9 @@ static bool password_verify_untimed(const char *password, const char *encoded);
 
 bool password_verify(const char *password, const char *encoded) {
     double started = now_monotonic_ms();
+    hash_slot_acquire();
     bool ok = password_verify_untimed(password, encoded);
+    hash_slot_release();
     g_timing.hash_ms += now_monotonic_ms() - started;
     return ok;
 }

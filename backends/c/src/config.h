@@ -10,6 +10,7 @@ typedef struct {
     char *host;
     int port;
     int workers;
+    int db_pool_size;           /* DB_POOL_SIZE, defaults to WORKERS */
     int max_body_bytes;
     int idle_timeout_sec;
     bool trust_proxy;           /* use X-Forwarded-For for client IP */
@@ -20,6 +21,7 @@ typedef struct {
     char *jwt_secret;
     int access_token_ttl;       /* seconds */
     argon2_params_t argon2;     /* password hashing cost */
+    int hash_concurrency;       /* HASH_CONCURRENCY: hashes computed at once (each uses argon2.memory_kib) */
 
     char *app_url;              /* frontend URL used in email links */
     char *site_name;

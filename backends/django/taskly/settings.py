@@ -87,6 +87,7 @@ TASKLY = {
     "ARGON2_MEMORY_KIB": env_int("ARGON2_MEMORY_KIB", 19456, 8, 4 * 1024 * 1024),
     "ARGON2_ITERATIONS": env_int("ARGON2_ITERATIONS", 2, 1, 100),
     "ARGON2_PARALLELISM": env_int("ARGON2_PARALLELISM", 1, 1, 64),
+    "HASH_CONCURRENCY": env_int("HASH_CONCURRENCY", os.cpu_count() or 1, 1, 1024),
     "COOKIE_SECURE": env_bool("COOKIE_SECURE", not DEBUG),
     "APP_URL": env("APP_URL", "http://localhost:3000").rstrip("/"),
     "SITE_NAME": env("SITE_NAME", "Taskly"),

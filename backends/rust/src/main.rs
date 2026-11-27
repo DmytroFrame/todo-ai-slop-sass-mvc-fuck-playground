@@ -99,7 +99,7 @@ async fn run(command: &str, arg: Option<&str>, config: Config) -> Result<(), Str
         options.disable_statement_logging()
     };
     let pool = AnyPoolOptions::new()
-        .max_connections(config.workers as u32)
+        .max_connections(config.db_pool_size)
         .after_connect(move |conn, _| {
             Box::pin(async move {
                 let setup = match engine {

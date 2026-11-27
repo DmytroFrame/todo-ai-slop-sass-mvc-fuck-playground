@@ -171,6 +171,7 @@ Environment variables (all backends):
 | `JWT_SECRET` | — (required unless `DEBUG`) | ≥ 32 characters; share it between backends that serve one database |
 | `ACCESS_TOKEN_TTL` | `900` | seconds |
 | `ARGON2_MEMORY_KIB`, `ARGON2_ITERATIONS`, `ARGON2_PARALLELISM` | `19456`, `2`, `1` | password hashing cost |
+| `HASH_CONCURRENCY` | number of CPUs | passwords hashed at once; each hash uses `ARGON2_MEMORY_KIB` |
 | `COOKIE_SECURE` | `1` (`0` with `DEBUG`) | `Secure` flag on the refresh cookie |
 | `APP_URL`, `SITE_NAME` | `http://localhost:3000`, `Taskly` | email links and texts |
 | `EMAIL_BACKEND` | `console` | `console` prints emails to stderr; `smtp` sends them |
@@ -178,7 +179,8 @@ Environment variables (all backends):
 | `AUTH_RATE_LIMIT` | `30` | per IP per minute; `0` disables |
 | `TRUST_PROXY` | `0` | take the client IP from `X-Forwarded-For` |
 | `CORS_ALLOW_ORIGIN` | unset | allowed origin for cross-origin clients (no credentials) |
-| `WORKERS` | `16` | worker threads / processes (and DB pool size) |
+| `WORKERS` | `16` | worker threads |
+| `DB_POOL_SIZE` | `WORKERS` | database connections (Django: one per thread) |
 | `MAX_BODY_BYTES` | `1048576` | request body limit |
 | `LOG_LEVEL` | `info` | `warn` silences the per-request log line |
 | `SERVER_TIMING` | `0` | add a `Server-Timing` header: `db` (with query count), `pool` where measurable, `hash` (password hashing), `app` (the rest), `total` |

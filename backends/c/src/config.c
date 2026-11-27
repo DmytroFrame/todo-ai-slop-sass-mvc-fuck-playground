@@ -1,6 +1,7 @@
 #include "config.h"
 
 #include <stdlib.h>
+#include <unistd.h>
 #include <string.h>
 
 #include "util.h"
@@ -46,7 +47,8 @@ bool config_load(void) {
     c->debug = env_bool("DEBUG", false);
     c->host = env_dup("HOST", "0.0.0.0");
     ok &= env_int("PORT", 8080, 1, 65535, &c->port);
-    ok &= env_int("WORKERS", 16, 1, 1024, &c->workers);
+    ok &= env_int("WORKERS", 16, 1, 4096, &c->workers);
+    ok &= env_int("DB_POOL_SIZE", c->workers, 1, 1024, &c->db_pool_size);
     ok &= env_int("MAX_BODY_BYTES", 1024 * 1024, 1024, 64 * 1024 * 1024, &c->max_body_bytes);
     ok &= env_int("IDLE_TIMEOUT", 10, 1, 3600, &c->idle_timeout_sec);
     c->trust_proxy = env_bool("TRUST_PROXY", false);
@@ -72,6 +74,8 @@ bool config_load(void) {
     ok &= env_int("ARGON2_ITERATIONS", 2, 1, 100, &iterations);
     ok &= env_int("ARGON2_PARALLELISM", 1, 1, 64, &parallelism);
     c->argon2 = (argon2_params_t){(uint32_t)memory, (uint32_t)iterations, (uint32_t)parallelism};
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    ok &= env_int("HASH_CONCURRENCY", cpus > 0 ? (int)cpus : 1, 1, 1024, &c->hash_concurrency);
 
     c->app_url = env_dup("APP_URL", "http://localhost:3000");
     size_t n = strlen(c->app_url);

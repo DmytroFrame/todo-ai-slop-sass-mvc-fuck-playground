@@ -49,8 +49,8 @@ int main(int argc, char **argv) {
     if (!(serve || migrate || (admin && argc == 3))) return usage(argv[0]);
     if (!config_load()) return 1;
 
-    /* One DB connection per worker, so a worker never waits for the pool. */
-    if (!db_pool_init(g_config.database_url, serve ? g_config.workers : 1)) return 1;
+    /* By default one DB connection per worker; DB_POOL_SIZE can cap it (waits show in Server-Timing). */
+    if (!db_pool_init(g_config.database_url, serve ? g_config.db_pool_size : 1)) return 1;
     if (admin) {
         int rc = make_admin(argv[2]);
         db_pool_close();

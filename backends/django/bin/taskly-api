@@ -14,10 +14,11 @@ case "${1:-serve}" in
     exec "$PYTHON" manage.py make_admin "$2" ;;
   serve)
     "$PYTHON" manage.py migrate_spec
-    # One process with threads: the rate limiter and caches are per process.
+    # PROCESSES=1 by default: the rate limiter lives in process memory, so with more
+    # processes each enforces AUTH_RATE_LIMIT on its own. Threads per process: WORKERS.
     exec "$PYTHON" -m gunicorn taskly.wsgi:application \
       --bind "${HOST:-0.0.0.0}:${PORT:-8080}" \
-      --workers 1 --threads "${WORKERS:-16}" --worker-class gthread \
+      --workers "${PROCESSES:-1}" --threads "${WORKERS:-16}" --worker-class gthread \
       --graceful-timeout 15 --keep-alive 10 \
       --limit-request-field_size 16384 --error-logfile - ;;
   *)
