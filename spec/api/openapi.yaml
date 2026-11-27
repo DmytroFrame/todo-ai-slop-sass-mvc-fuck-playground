@@ -3,27 +3,40 @@ info:
   title: Taskly API
   version: 1.0.0
   description: |
-    Shared contract of the C (`c-api/`) and Rust (`rs-api/`) backends.
-    Both are verified against it by `c-api/tests/integration_test.py`;
-    the web client (`web/`) generates its TypeScript types from this file.
+    The reference contract for every Taskly backend (`backends/*`). A backend is
+    conformant when it passes `spec/conformance`. Read together with
+    `spec/README.md` (sessions, tokens, passwords, CLI, configuration) and
+    `spec/db/schema.md` (storage).
 
-    **Authentication**: `Authorization: Bearer <access_token>` (JWT, 15 min).
-    Personal API tokens (`tk_…`) work for `/todos` only.
+    ## Authentication
 
-    **Browser sessions**: send `X-Session-Mode: cookie` on auth requests and the
-    refresh token travels in an httpOnly `SameSite=Strict` cookie
-    (`taskly_refresh`, path `/api/v1/auth`) instead of the JSON body.
-    Without the header the cookie is ignored (CSRF protection).
+    | Credential | Where | Lifetime | Used for |
+    |---|---|---|---|
+    | Access token (JWT, HS256) | `Authorization: Bearer …` | 15 min | every authenticated call |
+    | Refresh token | httpOnly cookie `taskly_refresh`, `Path=/api/v1/auth/refresh`, `SameSite=Strict` | rotated on every refresh; the session ends after 365 days without a refresh | `POST /auth/refresh` only |
+    | Personal API token (`tk_…`) | `Authorization: Bearer …` | until revoked | `/todos` only (scripts, integrations) |
 
-    **Errors**: JSON `Error` objects. Request bodies with unknown fields are rejected.
+    Every login creates a **session**. A session ends only when the user (or an
+    admin) deletes it, after 365 days of inactivity, or for security reasons:
+    a replayed refresh token ends that session, a password reset by email ends all
+    sessions of the account.
+
+    ## Conventions
+
+    - JSON bodies only (`Content-Type: application/json`); unknown body fields → 400.
+    - Timestamps are RFC 3339 UTC with second precision: `2026-11-27T18:04:05Z`.
+    - Errors use the `Error` schema. `error` is English text for humans; branch on
+      the HTTP status and `code`.
 servers:
   - url: /
 
 tags:
-  - name: auth
-  - name: account
-  - name: todos
-  - name: meta
+  - { name: meta }
+  - { name: auth, description: Account creation, login and session refresh }
+  - { name: sessions, description: The signed-in user's sessions (devices) }
+  - { name: account }
+  - { name: todos }
+  - { name: admin, description: Requires `is_admin` }
 
 paths:
   /healthz:
@@ -49,12 +62,12 @@ paths:
                 properties:
                   plans: { type: array, items: { $ref: "#/components/schemas/Plan" } }
 
+  # ------------------------------------------------------------------ auth
   /api/v1/auth/signup:
     post:
       tags: [auth]
       operationId: signup
       description: Creates the account, sends a verification email and starts a session.
-      parameters: [{ $ref: "#/components/parameters/SessionMode" }]
       requestBody:
         required: true
         content:
@@ -64,11 +77,11 @@ paths:
               additionalProperties: false
               required: [email, password]
               properties:
-                email: { type: string, format: email }
-                password: { type: string, minLength: 8 }
+                email: { type: string, format: email, maxLength: 254 }
+                password: { $ref: "#/components/schemas/NewPassword" }
                 full_name: { type: string, maxLength: 150 }
       responses:
-        "201": { $ref: "#/components/responses/Session" }
+        "201": { $ref: "#/components/responses/LoginSession" }
         "400": { $ref: "#/components/responses/ValidationError" }
         "409": { $ref: "#/components/responses/ValidationError" }
         "429": { $ref: "#/components/responses/RateLimited" }
@@ -77,7 +90,6 @@ paths:
     post:
       tags: [auth]
       operationId: login
-      parameters: [{ $ref: "#/components/parameters/SessionMode" }]
       requestBody:
         required: true
         content:
@@ -90,9 +102,9 @@ paths:
                 email: { type: string }
                 password: { type: string }
       responses:
-        "200": { $ref: "#/components/responses/Session" }
+        "200": { $ref: "#/components/responses/LoginSession" }
         "400": { $ref: "#/components/responses/ValidationError" }
-        "401": { $ref: "#/components/responses/Error" }
+        "401": { description: Wrong email or password, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "429": { $ref: "#/components/responses/RateLimited" }
 
   /api/v1/auth/refresh:
@@ -100,42 +112,29 @@ paths:
       tags: [auth]
       operationId: refreshSession
       description: |
-        Rotates the refresh token (body field, or the session cookie in cookie mode).
-        Replaying a rotated token revokes every session of the user.
-      parameters: [{ $ref: "#/components/parameters/SessionMode" }]
-      requestBody:
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/RefreshTokenBody" }
+        Exchanges the refresh cookie for a new access token and rotates the cookie.
+        The request has no body. It must carry `X-Requested-With` (any value):
+        browsers can't add that header cross-site without a CORS preflight, so it
+        backs up `SameSite=Strict` against CSRF.
+
+        Presenting the session's *previous* refresh token (already rotated) means it
+        was copied: the session is deleted and the response is 401.
+      security: [{ refreshCookie: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/XRequestedWith" }
       responses:
-        "200": { $ref: "#/components/responses/Session" }
-        "400": { $ref: "#/components/responses/ValidationError" }
-        "401": { $ref: "#/components/responses/Error" }
+        "200":
+          description: New access token; `Set-Cookie` carries the rotated refresh token.
+          headers:
+            Set-Cookie: { $ref: "#/components/headers/RefreshCookie" }
+          content: { application/json: { schema: { $ref: "#/components/schemas/AccessToken" } } }
+        "401":
+          description: No valid session. `Set-Cookie` expires the cookie.
+          headers:
+            Set-Cookie: { $ref: "#/components/headers/ClearRefreshCookie" }
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403": { description: "`X-Requested-With` missing (code `csrf_check_failed`)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "429": { $ref: "#/components/responses/RateLimited" }
-
-  /api/v1/auth/logout:
-    post:
-      tags: [auth]
-      operationId: logout
-      parameters: [{ $ref: "#/components/parameters/SessionMode" }]
-      requestBody:
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/RefreshTokenBody" }
-      responses:
-        "204": { description: Session ended (cookie expired in cookie mode) }
-        "400": { $ref: "#/components/responses/ValidationError" }
-        "401": { $ref: "#/components/responses/Error" }
-
-  /api/v1/auth/logout-all:
-    post:
-      tags: [auth]
-      operationId: logoutAll
-      security: [{ jwt: [] }]
-      parameters: [{ $ref: "#/components/parameters/SessionMode" }]
-      responses:
-        "204": { description: All sessions and access tokens revoked }
-        "401": { $ref: "#/components/responses/Error" }
 
   /api/v1/auth/verify-email:
     post:
@@ -156,25 +155,25 @@ paths:
                 required: [user]
                 properties:
                   user: { $ref: "#/components/schemas/User" }
-        "400": { $ref: "#/components/responses/Error" }
+        "400": { description: Invalid or used link (code `invalid_token`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "429": { $ref: "#/components/responses/RateLimited" }
 
   /api/v1/auth/resend-verification:
     post:
       tags: [auth]
       operationId: resendVerification
-      security: [{ jwt: [] }]
+      security: [{ accessToken: [] }]
       responses:
         "202": { $ref: "#/components/responses/Detail" }
-        "400": { $ref: "#/components/responses/Error" }
-        "401": { $ref: "#/components/responses/Error" }
+        "400": { description: Already verified (code `already_verified`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
   /api/v1/auth/password-reset:
     post:
       tags: [auth]
       operationId: requestPasswordReset
-      description: Always 202; never reveals whether the account exists.
+      description: Always 202, so the response never reveals whether the account exists.
       requestBody:
         required: true
         content:
@@ -194,7 +193,10 @@ paths:
     post:
       tags: [auth]
       operationId: confirmPasswordReset
-      description: Sets the new password, marks the email verified and ends all sessions.
+      description: |
+        Sets the new password and marks the email verified (the link proves mailbox
+        ownership). Deletes **all** sessions of the account: whoever knew the old
+        password may be signed in somewhere.
       requestBody:
         required: true
         content:
@@ -205,24 +207,86 @@ paths:
               required: [token, new_password]
               properties:
                 token: { type: string }
-                new_password: { type: string, minLength: 8 }
+                new_password: { $ref: "#/components/schemas/NewPassword" }
       responses:
-        "204": { description: Password changed }
+        "204":
+          description: Password changed, all sessions ended
+          headers:
+            Set-Cookie: { $ref: "#/components/headers/ClearRefreshCookie" }
         "400": { $ref: "#/components/responses/ValidationError" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
+  # -------------------------------------------------------------- sessions
+  /api/v1/sessions:
+    get:
+      tags: [sessions]
+      operationId: listSessions
+      description: The caller's sessions, most recently used first.
+      security: [{ accessToken: [] }]
+      responses:
+        "200":
+          description: Sessions
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [results]
+                properties:
+                  results: { type: array, items: { $ref: "#/components/schemas/Session" } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    delete:
+      tags: [sessions]
+      operationId: deleteSessions
+      description: Signs out everywhere, or everywhere else with `keep_current=true`.
+      security: [{ accessToken: [] }]
+      parameters:
+        - { name: keep_current, in: query, schema: { type: boolean, default: false } }
+      responses:
+        "200":
+          description: Number of deleted sessions. Without `keep_current` the cookie is expired.
+          headers:
+            Set-Cookie: { $ref: "#/components/headers/ClearRefreshCookie" }
+          content: { application/json: { schema: { $ref: "#/components/schemas/DeletedCount" } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/sessions/current:
+    delete:
+      tags: [sessions]
+      operationId: logout
+      description: Ends the session of this access token (log out) and expires the cookie.
+      security: [{ accessToken: [] }]
+      responses:
+        "204":
+          description: Logged out
+          headers:
+            Set-Cookie: { $ref: "#/components/headers/ClearRefreshCookie" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/sessions/{id}:
+    delete:
+      tags: [sessions]
+      operationId: deleteSession
+      description: Ends one of the caller's sessions (e.g. a lost phone).
+      security: [{ accessToken: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Session ended }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # --------------------------------------------------------------- account
   /api/v1/me:
     get:
       tags: [account]
       operationId: getMe
-      security: [{ jwt: [] }]
+      security: [{ accessToken: [] }]
       responses:
         "200": { $ref: "#/components/responses/Me" }
-        "401": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
     patch:
       tags: [account]
       operationId: updateMe
-      security: [{ jwt: [] }]
+      security: [{ accessToken: [] }]
       requestBody:
         required: true
         content:
@@ -235,12 +299,12 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Me" }
         "400": { $ref: "#/components/responses/ValidationError" }
-        "401": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
     delete:
       tags: [account]
       operationId: deleteMe
-      security: [{ jwt: [] }]
-      parameters: [{ $ref: "#/components/parameters/SessionMode" }]
+      description: Deletes the account with all its sessions, tokens and tasks.
+      security: [{ accessToken: [] }]
       requestBody:
         required: true
         content:
@@ -252,17 +316,19 @@ paths:
               properties:
                 password: { type: string }
       responses:
-        "204": { description: Account and all its data deleted }
+        "204":
+          description: Account deleted
+          headers:
+            Set-Cookie: { $ref: "#/components/headers/ClearRefreshCookie" }
         "400": { $ref: "#/components/responses/ValidationError" }
-        "401": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
 
   /api/v1/me/password:
     post:
       tags: [account]
       operationId: changePassword
-      description: Ends every other session and returns a fresh one.
-      security: [{ jwt: [] }]
-      parameters: [{ $ref: "#/components/parameters/SessionMode" }]
+      description: The current session always stays signed in; other sessions only if requested.
+      security: [{ accessToken: [] }]
       requestBody:
         required: true
         content:
@@ -273,17 +339,26 @@ paths:
               required: [current_password, new_password]
               properties:
                 current_password: { type: string }
-                new_password: { type: string, minLength: 8 }
+                new_password: { $ref: "#/components/schemas/NewPassword" }
+                sign_out_other_sessions: { type: boolean, default: false }
       responses:
-        "200": { $ref: "#/components/responses/Session" }
+        "200":
+          description: Password changed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [signed_out_sessions]
+                properties:
+                  signed_out_sessions: { type: integer }
         "400": { $ref: "#/components/responses/ValidationError" }
-        "401": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
 
   /api/v1/me/plan:
     put:
       tags: [account]
       operationId: changePlan
-      security: [{ jwt: [] }]
+      security: [{ accessToken: [] }]
       requestBody:
         required: true
         content:
@@ -297,16 +372,16 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Me" }
         "400": { $ref: "#/components/responses/ValidationError" }
-        "401": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
 
   /api/v1/me/tokens:
     get:
       tags: [account]
       operationId: listApiTokens
-      security: [{ jwt: [] }]
+      security: [{ accessToken: [] }]
       responses:
         "200":
-          description: Personal API tokens (without keys)
+          description: Personal API tokens (without keys), newest first
           content:
             application/json:
               schema:
@@ -314,11 +389,11 @@ paths:
                 required: [results]
                 properties:
                   results: { type: array, items: { $ref: "#/components/schemas/ApiToken" } }
-        "401": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
     post:
       tags: [account]
       operationId: createApiToken
-      security: [{ jwt: [] }]
+      security: [{ accessToken: [] }]
       requestBody:
         required: true
         content:
@@ -331,44 +406,46 @@ paths:
                 name: { type: string, minLength: 1, maxLength: 100 }
       responses:
         "201":
-          description: Token created; `key` is shown only once
+          description: Token created; `key` is returned only now
           content: { application/json: { schema: { $ref: "#/components/schemas/ApiTokenCreated" } } }
         "400": { $ref: "#/components/responses/ValidationError" }
-        "401": { $ref: "#/components/responses/Error" }
-        "403": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { description: Plan limit (code `plan_limit_reached`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
 
   /api/v1/me/tokens/{id}:
     delete:
       tags: [account]
       operationId: revokeApiToken
-      security: [{ jwt: [] }]
+      security: [{ accessToken: [] }]
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "204": { description: Revoked }
-        "401": { $ref: "#/components/responses/Error" }
-        "404": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
 
+  # ----------------------------------------------------------------- todos
   /api/v1/todos:
     get:
       tags: [todos]
       operationId: listTodos
-      security: [{ jwt: [] }, { apiToken: [] }]
+      description: Ordered by `is_done`, priority (high first), `due_date` (nulls last), newest first.
+      security: [{ accessToken: [] }, { apiToken: [] }]
       parameters:
         - { name: status, in: query, schema: { $ref: "#/components/schemas/TodoStatus" } }
         - { name: q, in: query, description: Case-insensitive substring of title or notes, schema: { type: string } }
-        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+        - { name: limit, in: query, description: Clamped to 1..100, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
         - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
       responses:
         "200":
           description: A page of tasks
           content: { application/json: { schema: { $ref: "#/components/schemas/TodoPage" } } }
-        "400": { $ref: "#/components/responses/Error" }
-        "401": { $ref: "#/components/responses/Error" }
-        "403": { $ref: "#/components/responses/Error" }
+        "400": { description: Invalid filter or paging, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/EmailNotVerified" }
     post:
       tags: [todos]
       operationId: createTodo
-      security: [{ jwt: [] }, { apiToken: [] }]
+      security: [{ accessToken: [] }, { apiToken: [] }]
       requestBody:
         required: true
         content:
@@ -379,42 +456,34 @@ paths:
       responses:
         "201": { $ref: "#/components/responses/Todo" }
         "400": { $ref: "#/components/responses/ValidationError" }
-        "401": { $ref: "#/components/responses/Error" }
-        "403": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { description: Email not verified or plan limit (`plan_limit_reached`), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
 
   /api/v1/todos/clear-completed:
     post:
       tags: [todos]
       operationId: clearCompletedTodos
-      security: [{ jwt: [] }, { apiToken: [] }]
+      security: [{ accessToken: [] }, { apiToken: [] }]
       responses:
-        "200":
-          description: Number of deleted tasks
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [deleted]
-                properties:
-                  deleted: { type: integer }
-        "401": { $ref: "#/components/responses/Error" }
-        "403": { $ref: "#/components/responses/Error" }
+        "200": { description: Deleted, content: { application/json: { schema: { $ref: "#/components/schemas/DeletedCount" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/EmailNotVerified" }
 
   /api/v1/todos/{id}:
     parameters: [{ $ref: "#/components/parameters/Id" }]
     get:
       tags: [todos]
       operationId: getTodo
-      security: [{ jwt: [] }, { apiToken: [] }]
+      security: [{ accessToken: [] }, { apiToken: [] }]
       responses:
         "200": { $ref: "#/components/responses/Todo" }
-        "401": { $ref: "#/components/responses/Error" }
-        "404": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
     patch:
       tags: [todos]
       operationId: updateTodo
-      description: Changes only the fields sent.
-      security: [{ jwt: [] }, { apiToken: [] }]
+      description: Changes only the fields sent. Setting `is_done` sets or clears `completed_at`.
+      security: [{ accessToken: [] }, { apiToken: [] }]
       requestBody:
         required: true
         content:
@@ -423,21 +492,109 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Todo" }
         "400": { $ref: "#/components/responses/ValidationError" }
-        "401": { $ref: "#/components/responses/Error" }
-        "404": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
     delete:
       tags: [todos]
       operationId: deleteTodo
-      security: [{ jwt: [] }, { apiToken: [] }]
+      security: [{ accessToken: [] }, { apiToken: [] }]
       responses:
         "204": { description: Deleted }
-        "401": { $ref: "#/components/responses/Error" }
-        "404": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # ----------------------------------------------------------------- admin
+  /api/v1/admin/users:
+    get:
+      tags: [admin]
+      operationId: adminListUsers
+      description: All users, newest first. `q` filters by email or name.
+      security: [{ accessToken: [] }]
+      parameters:
+        - { name: q, in: query, schema: { type: string } }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Offset" }
+      responses:
+        "200":
+          description: A page of users
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: "#/components/schemas/PageInfo" }
+                  - type: object
+                    required: [results]
+                    properties:
+                      results: { type: array, items: { $ref: "#/components/schemas/AdminUser" } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/AdminRequired" }
+
+  /api/v1/admin/users/{id}/sessions:
+    parameters: [{ $ref: "#/components/parameters/Id" }]
+    delete:
+      tags: [admin]
+      operationId: adminDeleteUserSessions
+      description: Signs a user out everywhere.
+      security: [{ accessToken: [] }]
+      responses:
+        "200": { description: Deleted, content: { application/json: { schema: { $ref: "#/components/schemas/DeletedCount" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/AdminRequired" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/admin/sessions:
+    get:
+      tags: [admin]
+      operationId: adminListSessions
+      description: Sessions of all users (or one with `user_id`), most recently used first.
+      security: [{ accessToken: [] }]
+      parameters:
+        - { name: user_id, in: query, schema: { type: integer, minimum: 1 } }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Offset" }
+      responses:
+        "200":
+          description: A page of sessions
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: "#/components/schemas/PageInfo" }
+                  - type: object
+                    required: [results]
+                    properties:
+                      results: { type: array, items: { $ref: "#/components/schemas/AdminSession" } }
+        "400": { description: Invalid filter or paging, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/AdminRequired" }
+
+  /api/v1/admin/sessions/{id}:
+    delete:
+      tags: [admin]
+      operationId: adminDeleteSession
+      security: [{ accessToken: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "204": { description: Session ended }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/AdminRequired" }
+        "404": { $ref: "#/components/responses/NotFound" }
 
 components:
   securitySchemes:
-    jwt: { type: http, scheme: bearer, bearerFormat: JWT }
-    apiToken: { type: http, scheme: bearer, description: "Personal API token (tk_…)" }
+    accessToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: "HS256 JWT with claims `sub`, `sid`, `iat`, `exp`, `typ: access` (see spec/README.md)."
+    apiToken:
+      type: http
+      scheme: bearer
+      description: "Personal API token `tk_…`; accepted by `/todos` endpoints only."
+    refreshCookie:
+      type: apiKey
+      in: cookie
+      name: taskly_refresh
 
   parameters:
     Id:
@@ -445,16 +602,36 @@ components:
       in: path
       required: true
       schema: { type: integer, minimum: 1 }
-    SessionMode:
-      name: X-Session-Mode
+    Limit:
+      name: limit
+      in: query
+      description: Clamped to 1..100
+      schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+    Offset:
+      name: offset
+      in: query
+      schema: { type: integer, minimum: 0, default: 0 }
+    XRequestedWith:
+      name: X-Requested-With
       in: header
-      description: "`cookie` = keep the refresh token in an httpOnly cookie (browsers)."
-      schema: { type: string, enum: [cookie] }
+      required: true
+      description: Any non-empty value (CSRF defence for the cookie).
+      schema: { type: string, minLength: 1 }
+
+  headers:
+    RefreshCookie:
+      description: "`taskly_refresh=<rt_…>; Path=/api/v1/auth/refresh; Max-Age=31536000; HttpOnly; SameSite=Strict; Secure`"
+      schema: { type: string }
+    ClearRefreshCookie:
+      description: "`taskly_refresh=; Path=/api/v1/auth/refresh; Max-Age=0; HttpOnly; SameSite=Strict; Secure`"
+      schema: { type: string }
 
   responses:
-    Session:
-      description: A session. `refresh_token` is absent in cookie mode.
-      content: { application/json: { schema: { $ref: "#/components/schemas/Session" } } }
+    LoginSession:
+      description: A new session. `Set-Cookie` carries the refresh token.
+      headers:
+        Set-Cookie: { $ref: "#/components/headers/RefreshCookie" }
+      content: { application/json: { schema: { $ref: "#/components/schemas/LoginResult" } } }
     Me:
       description: The current user with plan and usage
       content: { application/json: { schema: { $ref: "#/components/schemas/Me" } } }
@@ -470,14 +647,25 @@ components:
             required: [detail]
             properties:
               detail: { type: string }
-    Error:
-      description: Error
+    Unauthorized:
+      description: Missing, invalid or expired credentials, or the session was ended
+      headers:
+        WWW-Authenticate: { schema: { type: string, const: Bearer } }
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    NotFound:
+      description: Not found (or not yours)
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    EmailNotVerified:
+      description: Email not confirmed (code `email_not_verified`)
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    AdminRequired:
+      description: Caller is not an admin (code `admin_required`)
       content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
     ValidationError:
       description: Invalid input; see `fields`
       content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
     RateLimited:
-      description: Too many requests; see the Retry-After header
+      description: Too many requests; retry after `Retry-After` seconds
       headers:
         Retry-After: { schema: { type: integer } }
       content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
@@ -490,10 +678,15 @@ components:
         error: { type: string, description: Human-readable message (English) }
         code:
           type: string
-          description: Machine-readable code
-          enum: [email_not_verified, plan_limit_reached, invalid_token, already_verified]
+          enum:
+            - email_not_verified
+            - plan_limit_reached
+            - invalid_token
+            - already_verified
+            - admin_required
+            - csrf_check_failed
         fields:
-          description: "Field errors (`{field: [messages]}`), or the list of unknown fields"
+          description: "Field errors `{field: [messages]}`, or the list of unknown fields"
           oneOf:
             - type: object
               additionalProperties: { type: array, items: { type: string } }
@@ -501,12 +694,34 @@ components:
               items: { type: string }
         allowed: { type: array, items: { type: string } }
 
+    Timestamp: { type: string, format: date-time, examples: ["2026-11-27T18:04:05Z"] }
+
     Health:
       type: object
       required: [status, database]
       properties:
         status: { type: string, enum: [ok, degraded] }
         database: { type: string, enum: [ok, unavailable] }
+
+    NewPassword:
+      type: string
+      minLength: 8
+      maxLength: 1024
+      description: Not only digits, not a common password, not similar to the email.
+
+    DeletedCount:
+      type: object
+      required: [deleted]
+      properties:
+        deleted: { type: integer }
+
+    PageInfo:
+      type: object
+      required: [count, limit, offset]
+      properties:
+        count: { type: integer, description: Total matching items }
+        limit: { type: integer }
+        offset: { type: integer }
 
     PlanCode: { type: string, enum: [free, pro] }
     Plan:
@@ -516,20 +731,21 @@ components:
         code: { $ref: "#/components/schemas/PlanCode" }
         name: { type: string }
         price_monthly: { type: integer }
-        max_todos: { type: [integer, "null"], description: null = unlimited }
+        max_todos: { type: [integer, "null"], description: null means unlimited }
         max_api_tokens: { type: integer }
         features: { type: array, items: { type: string } }
 
     User:
       type: object
-      required: [id, email, full_name, email_verified, plan, created_at]
+      required: [id, email, full_name, email_verified, plan, is_admin, created_at]
       properties:
         id: { type: integer }
         email: { type: string }
         full_name: { type: string }
         email_verified: { type: boolean }
         plan: { $ref: "#/components/schemas/PlanCode" }
-        created_at: { type: string, format: date-time }
+        is_admin: { type: boolean }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
 
     Me:
       allOf:
@@ -540,26 +756,69 @@ components:
             subscription: { $ref: "#/components/schemas/Plan" }
             usage:
               type: object
-              required: [todos, api_tokens]
+              required: [todos, api_tokens, sessions]
               properties:
                 todos: { type: integer }
                 api_tokens: { type: integer }
+                sessions: { type: integer }
+
+    AccessToken:
+      type: object
+      required: [access_token, token_type, expires_in, session_id]
+      properties:
+        access_token: { type: string }
+        token_type: { type: string, const: Bearer }
+        expires_in: { type: integer, description: Seconds }
+        session_id: { type: integer }
+
+    LoginResult:
+      allOf:
+        - $ref: "#/components/schemas/AccessToken"
+        - type: object
+          required: [user]
+          properties:
+            user: { $ref: "#/components/schemas/User" }
 
     Session:
       type: object
-      required: [access_token, token_type, expires_in, user]
+      required: [id, current, created_at, last_used_at, expires_at, user_agent, ip]
       properties:
-        access_token: { type: string }
-        token_type: { type: string, enum: [Bearer] }
-        expires_in: { type: integer, description: Seconds }
-        refresh_token: { type: string, description: Absent in cookie mode }
-        user: { $ref: "#/components/schemas/User" }
+        id: { type: integer }
+        current: { type: boolean, description: The session of the access token making this request }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+        last_used_at: { $ref: "#/components/schemas/Timestamp" }
+        expires_at:
+          allOf: [{ $ref: "#/components/schemas/Timestamp" }]
+          description: "`last_used_at` + 365 days; moves forward with every refresh"
+        user_agent: { type: string, description: "From the login or latest refresh request" }
+        ip: { type: string, description: "From the login or latest refresh request" }
 
-    RefreshTokenBody:
+    AdminSession:
       type: object
-      additionalProperties: false
+      required: [id, user, created_at, last_used_at, expires_at, user_agent, ip]
       properties:
-        refresh_token: { type: string, description: Omit in cookie mode }
+        id: { type: integer }
+        user:
+          type: object
+          required: [id, email]
+          properties:
+            id: { type: integer }
+            email: { type: string }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+        last_used_at: { $ref: "#/components/schemas/Timestamp" }
+        expires_at: { $ref: "#/components/schemas/Timestamp" }
+        user_agent: { type: string }
+        ip: { type: string }
+
+    AdminUser:
+      allOf:
+        - $ref: "#/components/schemas/User"
+        - type: object
+          required: [is_active, last_login_at, session_count]
+          properties:
+            is_active: { type: boolean }
+            last_login_at: { oneOf: [{ $ref: "#/components/schemas/Timestamp" }, { type: "null" }] }
+            session_count: { type: integer }
 
     TokenBody:
       type: object
@@ -574,16 +833,16 @@ components:
       properties:
         id: { type: integer }
         name: { type: string }
-        prefix: { type: string }
-        created_at: { type: string, format: date-time }
-        last_used_at: { type: [string, "null"], format: date-time }
+        prefix: { type: string, description: First 10 characters of the key }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+        last_used_at: { oneOf: [{ $ref: "#/components/schemas/Timestamp" }, { type: "null" }] }
     ApiTokenCreated:
       allOf:
         - $ref: "#/components/schemas/ApiToken"
         - type: object
           required: [key]
           properties:
-            key: { type: string, description: Shown once; store it securely }
+            key: { type: string, description: "`tk_…`; shown once, stored only as a hash" }
 
     Priority: { type: string, enum: [low, medium, high] }
     TodoStatus: { type: string, enum: [all, active, done, overdue], default: all }
@@ -598,25 +857,24 @@ components:
         priority: { $ref: "#/components/schemas/Priority" }
         due_date: { type: [string, "null"], format: date }
         is_done: { type: boolean }
-        completed_at: { type: [string, "null"], format: date-time }
-        created_at: { type: string, format: date-time }
-        updated_at: { type: string, format: date-time }
+        completed_at: { oneOf: [{ $ref: "#/components/schemas/Timestamp" }, { type: "null" }] }
+        created_at: { $ref: "#/components/schemas/Timestamp" }
+        updated_at: { $ref: "#/components/schemas/Timestamp" }
 
     TodoWrite:
       type: object
       additionalProperties: false
       properties:
-        title: { type: string, minLength: 1, maxLength: 200 }
+        title: { type: string, minLength: 1, maxLength: 200, description: Not blank }
         notes: { type: [string, "null"], maxLength: 10000 }
         priority: { $ref: "#/components/schemas/Priority" }
         due_date: { type: [string, "null"], format: date }
         is_done: { type: boolean }
 
     TodoPage:
-      type: object
-      required: [count, limit, offset, results]
-      properties:
-        count: { type: integer }
-        limit: { type: integer }
-        offset: { type: integer }
-        results: { type: array, items: { $ref: "#/components/schemas/Todo" } }
+      allOf:
+        - $ref: "#/components/schemas/PageInfo"
+        - type: object
+          required: [results]
+          properties:
+            results: { type: array, items: { $ref: "#/components/schemas/Todo" } }
