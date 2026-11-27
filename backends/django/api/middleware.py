@@ -5,8 +5,10 @@ import time
 
 from django.conf import settings
 from django.core.exceptions import RequestDataTooBig
+from django.db import connection
 from django.http import HttpResponse, JsonResponse
 
+from . import timing
 from .auth import client_ip
 from .http import ApiError
 
@@ -34,6 +36,24 @@ class ApiMiddleware:
 
     def __call__(self, request):
         started = time.monotonic()
+        if settings.TASKLY["SERVER_TIMING"]:
+            timing.reset()
+            with connection.execute_wrapper(timing.db_wrapper):
+                response = self._handle(request)
+            response["Server-Timing"] = timing.header(time.monotonic() - started)
+        else:
+            response = self._handle(request)
+        log.info(
+            "%s %s %s %d %.1fms",
+            client_ip(request),
+            request.method,
+            request.path,
+            response.status_code,
+            (time.monotonic() - started) * 1000,
+        )
+        return response
+
+    def _handle(self, request):
         try:
             length = int(request.META.get("CONTENT_LENGTH") or 0)
         except ValueError:
@@ -48,14 +68,6 @@ class ApiMiddleware:
         response["X-Content-Type-Options"] = "nosniff"
         response["Cache-Control"] = "no-store"
         self._cors(request, response)
-        log.info(
-            "%s %s %s %d %.1fms",
-            client_ip(request),
-            request.method,
-            request.path,
-            response.status_code,
-            (time.monotonic() - started) * 1000,
-        )
         return response
 
     def process_exception(self, request, exception):

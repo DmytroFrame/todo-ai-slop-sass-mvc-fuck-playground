@@ -6,8 +6,8 @@ C17 on raw POSIX sockets: its own HTTP/1.1 server, libpq, OpenSSL, libcurl and c
 | Concern | Choice |
 |---|---|
 | HTTP | own HTTP/1.1 server, thread pool, keep-alive, pipelining, strict parsing |
-| Database | PostgreSQL via libpq, one connection per worker |
-| Migrations | `spec/db/migrations/postgres`, embedded into the binary at build time |
+| Database | PostgreSQL (libpq) or SQLite, one connection per worker; SQL written once with portable markers (`src/sql_dialect.c`) |
+| Migrations | `spec/db/migrations/<engine>`, embedded into the binary at build time |
 | Passwords | Argon2id via OpenSSL `EVP_KDF` (needs OpenSSL ≥ 3.2); legacy PBKDF2 verify |
 | Tokens | HS256 JWT, SHA-256 hashes, OpenSSL RNG |
 | JSON | cJSON 1.7.18 (vendored in `third_party/`) |

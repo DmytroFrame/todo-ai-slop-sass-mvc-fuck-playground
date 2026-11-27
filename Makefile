@@ -12,7 +12,7 @@ help:
 	@echo "make unit                unit tests of every component"
 	@echo "make spec-check          PostgreSQL and SQLite migrations describe the same schema"
 	@echo "make conformance         all backends vs spec/conformance, plus interop on one database"
-	@echo "make conformance-sqlite  the Django backend on SQLite"
+	@echo "make conformance-sqlite  the same on SQLite"
 	@echo "make e2e                 browser tests of the frontend against every backend"
 	@echo "make test                all of the above"
 	@echo "make up                  docker compose up --build (http://localhost:3000)"
@@ -46,7 +46,7 @@ conformance:
 	python3 spec/conformance/run.py c rust django --db $(PG_URL)/taskly_conformance_test
 
 conformance-sqlite:
-	python3 spec/conformance/run.py django --db sqlite
+	python3 spec/conformance/run.py c rust django --db sqlite
 
 e2e:
 	cd frontend && scripts/e2e.sh ../backends/c/build/taskly-api $(PG_URL)/taskly_c_e2e_test

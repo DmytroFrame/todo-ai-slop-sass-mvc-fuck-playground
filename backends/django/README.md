@@ -2,7 +2,7 @@
 
 A conformant implementation of the [Taskly standard](../../spec/README.md) in plain
 Django (no DRF): a JSON API over the shared schema. Interchangeable with the C and
-Rust backends on the same database, and the only one that also runs on **SQLite**.
+Rust backends on the same database, PostgreSQL or SQLite.
 
 | Concern | Choice |
 |---|---|

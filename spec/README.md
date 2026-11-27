@@ -165,7 +165,7 @@ Environment variables (all backends):
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `DATABASE_URL` | — | `postgresql://…`, or `sqlite:///absolute/path.db` where the backend supports SQLite |
+| `DATABASE_URL` | — | `postgresql://…` or `sqlite:///absolute/path.db` |
 | `HOST`, `PORT` | `0.0.0.0`, `8080` | listen address |
 | `DEBUG` | `0` | development mode: relaxed `JWT_SECRET`, `COOKIE_SECURE` defaults to off |
 | `JWT_SECRET` | — (required unless `DEBUG`) | ≥ 32 characters; share it between backends that serve one database |
@@ -180,6 +180,8 @@ Environment variables (all backends):
 | `CORS_ALLOW_ORIGIN` | unset | allowed origin for cross-origin clients (no credentials) |
 | `WORKERS` | `16` | worker threads / processes (and DB pool size) |
 | `MAX_BODY_BYTES` | `1048576` | request body limit |
+| `LOG_LEVEL` | `info` | `warn` silences the per-request log line |
+| `SERVER_TIMING` | `0` | add a `Server-Timing` header: `db` (with query count), `pool` where measurable, `hash` (password hashing), `app` (the rest), `total` |
 
 In `console` mode emails are printed to stderr as:
 

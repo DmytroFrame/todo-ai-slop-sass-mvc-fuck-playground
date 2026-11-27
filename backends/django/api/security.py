@@ -12,6 +12,8 @@ from argon2 import PasswordHasher, Type
 from argon2.exceptions import Argon2Error, InvalidHashError
 from django.conf import settings
 
+from . import timing
+
 # ---------------------------------------------------------------- passwords
 
 
@@ -30,7 +32,11 @@ def _hasher():
 
 def hash_password(password):
     """Argon2id PHC string: $argon2id$v=19$m=…,t=…,p=…$salt$hash"""
-    return _hasher().hash(password)
+    started = time.perf_counter()
+    try:
+        return _hasher().hash(password)
+    finally:
+        timing.add_hash(time.perf_counter() - started)
 
 
 def _verify_pbkdf2(password, encoded):
@@ -47,6 +53,14 @@ def _verify_pbkdf2(password, encoded):
 
 def verify_password(password, encoded):
     """Returns (valid, needs_rehash)."""
+    started = time.perf_counter()
+    try:
+        return _verify(password, encoded)
+    finally:
+        timing.add_hash(time.perf_counter() - started)
+
+
+def _verify(password, encoded):
     if encoded.startswith("pbkdf2_sha256$"):
         return _verify_pbkdf2(password, encoded), True
     if not encoded.startswith("$argon2id$"):

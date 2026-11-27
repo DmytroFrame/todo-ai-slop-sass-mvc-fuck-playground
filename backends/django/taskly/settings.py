@@ -100,6 +100,7 @@ TASKLY = {
     "TRUST_PROXY": env_bool("TRUST_PROXY"),
     "CORS_ALLOW_ORIGIN": env("CORS_ALLOW_ORIGIN"),
     "MAX_BODY_BYTES": env_int("MAX_BODY_BYTES", 1024 * 1024, 1024, 64 * 1024 * 1024),
+    "SERVER_TIMING": env_bool("SERVER_TIMING"),
 }
 if TASKLY["EMAIL_BACKEND"] not in ("console", "smtp"):
     raise ImproperlyConfigured("EMAIL_BACKEND must be 'console' or 'smtp'")

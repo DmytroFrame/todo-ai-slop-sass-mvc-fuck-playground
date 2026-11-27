@@ -16,9 +16,9 @@ spec/                       THE STANDARD — read this first
   conformance/              black-box tests every backend must pass + interop tests
 
 backends/
-  c/                        C17, own HTTP server, libpq, OpenSSL
-  rust/                     axum, sqlx, rustls
-  django/                   plain Django JSON API; PostgreSQL or SQLite
+  c/                        C17, own HTTP server, libpq/SQLite, OpenSSL
+  rust/                     axum, sqlx (PostgreSQL/SQLite), rustls
+  django/                   plain Django JSON API (PostgreSQL/SQLite)
 
 frontend/                   SolidJS + TypeScript, types generated from the OpenAPI file
 deploy/backend.env.example  configuration shared by every backend

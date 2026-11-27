@@ -161,7 +161,19 @@ static void vlog(const char *level, const char *fmt, va_list ap) {
     pthread_mutex_unlock(&log_mutex);
 }
 
+/* LOG_LEVEL=warn (or warning/error) silences info lines such as the per-request log. */
+static bool info_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *level = getenv("LOG_LEVEL");
+        enabled = !(level && (str_eq_nocase(level, "warn") || str_eq_nocase(level, "warning") ||
+                              str_eq_nocase(level, "error")));
+    }
+    return enabled;
+}
+
 void log_info(const char *fmt, ...) {
+    if (!info_enabled()) return;
     va_list ap;
     va_start(ap, fmt);
     vlog("INFO", fmt, ap);
