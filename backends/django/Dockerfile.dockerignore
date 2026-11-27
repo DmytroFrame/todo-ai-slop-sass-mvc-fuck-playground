@@ -1,0 +1,5 @@
+*
+!spec/db/migrations/
+!backends/django/
+backends/django/.venv/
+**/__pycache__/

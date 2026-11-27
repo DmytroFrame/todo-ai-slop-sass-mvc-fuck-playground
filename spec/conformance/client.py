@@ -157,8 +157,12 @@ def email_token(log_path, kind, email, timeout=5.0):
 def sql(db_url, statement, params=()):
     """Run one statement against the backend's database (PostgreSQL via psql, or SQLite)."""
     if db_url.startswith("sqlite:///"):
-        with sqlite3.connect(sqlite_path(db_url)) as db:
-            return db.execute(statement, params).fetchall()
+        db = sqlite3.connect(sqlite_path(db_url), timeout=10)
+        try:
+            with db:  # commits
+                return db.execute(statement, params).fetchall()
+        finally:
+            db.close()
     if params:
         raise ValueError("params are only supported for SQLite; inline trusted values instead")
     out = subprocess.run(

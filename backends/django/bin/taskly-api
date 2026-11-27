@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# The standard backend CLI (spec/README.md §7) for the Django implementation.
+#   taskly-api migrate | serve | make-admin <email>
+set -euo pipefail
+cd "$(dirname "$0")/.."
+PYTHON=${PYTHON:-$( [[ -x .venv/bin/python ]] && echo .venv/bin/python || echo python3 )}
+export DJANGO_SETTINGS_MODULE=taskly.settings
+
+case "${1:-serve}" in
+  migrate)
+    exec "$PYTHON" manage.py migrate_spec ;;
+  make-admin)
+    [[ $# -eq 2 ]] || { echo "usage: taskly-api make-admin <email>" >&2; exit 2; }
+    exec "$PYTHON" manage.py make_admin "$2" ;;
+  serve)
+    "$PYTHON" manage.py migrate_spec
+    # One process with threads: the rate limiter and caches are per process.
+    exec "$PYTHON" -m gunicorn taskly.wsgi:application \
+      --bind "${HOST:-0.0.0.0}:${PORT:-8080}" \
+      --workers 1 --threads "${WORKERS:-16}" --worker-class gthread \
+      --graceful-timeout 15 --keep-alive 10 \
+      --limit-request-field_size 16384 --error-logfile - ;;
+  *)
+    echo "usage: taskly-api [serve | migrate | make-admin <email>]" >&2
+    exit 2 ;;
+esac

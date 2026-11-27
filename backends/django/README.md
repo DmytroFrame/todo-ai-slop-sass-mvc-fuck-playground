@@ -1,75 +1,59 @@
-# Taskly — Todo SaaS on plain Django
+# Taskly backend in Django
 
-Personal task manager built with Django only (no DRF, no allauth, no frontend framework).
+A conformant implementation of the [Taskly standard](../../spec/README.md) in plain
+Django (no DRF): a JSON API over the shared schema. Interchangeable with the C and
+Rust backends on the same database, and the only one that also runs on **SQLite**.
 
-**Features**
+| Concern | Choice |
+|---|---|
+| HTTP | Django views + one middleware, served by gunicorn (1 process, threads) |
+| Database | PostgreSQL (psycopg 3) or SQLite; ORM models with `managed = False` over the spec tables |
+| Migrations | `spec/db/migrations/<postgres|sqlite>` via `api/migrator.py`; Django migrations are not used |
+| Passwords | Argon2id (`argon2-cffi`); legacy PBKDF2 verify |
+| Tokens | HS256 JWT on the standard library (`hmac`, `hashlib`) |
+| Email | smtplib in a background thread, or console |
 
-- Email-based accounts (custom `User` model, no usernames)
-- Email verification (signed single-use links, resend with cooldown)
-- Password reset & change
-- Tasks: priorities, due dates, notes, filters (active / done / overdue), search, pagination
-- Plans: Free (50 tasks, 1 API token) and Pro (unlimited, 10 tokens) — switched manually, ready for a payment provider
-- REST API with personal Bearer tokens (stored as SHA-256 hashes)
-- Account deletion, Django admin, light/dark UI
-
-## Run locally
+## Run
 
 ```bash
-cp .env.example .env
-docker compose up -d db                 # PostgreSQL on :5432
-python -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python manage.py migrate
-.venv/bin/python manage.py createsuperuser
-.venv/bin/python manage.py runserver
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+set -a; . ../../deploy/backend.env; set +a     # see deploy/backend.env.example
+# DATABASE_URL=postgresql://…  or  sqlite:////absolute/path/taskly.sqlite3
+bin/taskly-api migrate
+bin/taskly-api make-admin you@example.com
+bin/taskly-api serve
 ```
 
-Or everything in Docker: `docker compose up --build`.
+`bin/taskly-api` is the standard CLI (spec/README.md §7). `serve` runs gunicorn with
+one process and `WORKERS` threads, because the rate limiter lives in memory; to
+scale out, move it to a shared store first. Migrations are read from `../../spec`
+(override with `TASKLY_SPEC_DIR`).
 
-Emails (verification, password reset) are printed to the console in development.
+Docker, from the repository root: `docker compose up --build api-django`.
 
 ## Tests
 
 ```bash
-.venv/bin/python manage.py test                  # against PostgreSQL
-DB_ENGINE=sqlite .venv/bin/python manage.py test # without a DB server
+DEBUG=1 .venv/bin/python manage.py test api           # unit tests (no database)
+python3 ../../spec/conformance/run.py django          # PostgreSQL
+python3 ../../spec/conformance/run.py django --db sqlite
 ```
 
-## API
+The raw-HTTP protocol checks of the conformance suite are skipped: gunicorn (or the
+reverse proxy in front of it) owns the HTTP layer.
 
-Create a token in **Settings → API tokens**, then:
-
-```bash
-TOKEN=tk_...
-curl -H "Authorization: Bearer $TOKEN" localhost:8000/api/v1/todos/?status=active
-curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-     -d '{"title": "Ship it", "priority": "high", "due_date": "2026-12-31"}' \
-     localhost:8000/api/v1/todos/
-curl -X PATCH -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-     -d '{"is_done": true}' localhost:8000/api/v1/todos/1/
-curl -X DELETE -H "Authorization: Bearer $TOKEN" localhost:8000/api/v1/todos/1/
-```
-
-| Method | Path | Notes |
-|---|---|---|
-| GET | `/api/v1/todos/` | `status=all\|active\|done\|overdue`, `limit` (≤100), `offset` |
-| POST | `/api/v1/todos/` | `title`, `notes`, `priority` (`low\|medium\|high`), `due_date`, `is_done` |
-| GET / PATCH / DELETE | `/api/v1/todos/<id>/` | PATCH changes only the fields sent |
-
-Errors are JSON: `{"error": "...", "fields": {...}}`; hitting the plan limit returns 403 with `"code": "plan_limit_reached"`.
-
-## Project layout
+## Layout
 
 ```
-config/      settings (env-driven), root urls, landing page, /healthz
-accounts/    User model, plans, API tokens, signup/login/verify/reset/settings/billing
-todos/       Todo model, web views, JSON API, plan limits
-templates/   Django templates (+ plain-text emails)
-static/css/  single stylesheet
+bin/taskly-api            CLI: migrate | serve | make-admin
+taskly/settings.py        configuration from the shared environment variables
+taskly/urls.py            the routes of spec/api/openapi.yaml
+api/middleware.py         JSON errors, body limit, security headers, CORS, request log, 405s
+api/auth.py               authentication decorators, sessions, refresh cookie
+api/security.py           Argon2id, PBKDF2, HS256 JWT, tokens
+api/views/                auth, sessions + admin, account, todos, serializers
+api/models.py             unmanaged models over the spec schema
+api/migrator.py           spec migration runner (PostgreSQL and SQLite)
+api/validation.py, services.py (plans, rate limiter, email)
+api/tests/                unit tests
 ```
-
-## Production notes
-
-- Set `DJANGO_DEBUG=0`, a strong `DJANGO_SECRET_KEY`, `DJANGO_ALLOWED_HOSTS`, `DJANGO_CSRF_TRUSTED_ORIGINS`, `SITE_URL` and SMTP settings.
-- With `DEBUG` off, HTTPS redirect, secure cookies and HSTS are on; run behind a proxy that sets `X-Forwarded-Proto`.
-- The Docker image runs gunicorn; serve `/static/` (from `staticfiles/` after `collectstatic`) via nginx or your CDN.
-- Billing: `accounts/plans.py` holds the limits; to charge money, set `user.plan` from your payment provider's webhook instead of the manual switch in `accounts.views.billing`.
