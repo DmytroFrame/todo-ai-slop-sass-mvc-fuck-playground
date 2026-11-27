@@ -10,6 +10,7 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use axum::response::IntoResponse;
+use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -53,16 +54,32 @@ fn protocol_guard(req: &Request<Incoming>, config: &Config) -> Option<Response<B
     if req.headers().contains_key(header::TRANSFER_ENCODING) {
         return reject(StatusCode::NOT_IMPLEMENTED, "Chunked request bodies are not supported.");
     }
-    let too_large = req
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .is_some_and(|n| n > config.max_body_bytes as u64);
-    if too_large {
+    if content_length(req).is_some_and(|n| n > config.max_body_bytes as u64) {
         return reject(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large.");
     }
     None
+}
+
+fn content_length(req: &Request<Incoming>) -> Option<u64> {
+    req.headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+}
+
+/// Read and discard a rejected body before answering, so the client sees our
+/// response instead of a connection reset (the C server does a lingering close).
+/// Bounded in size and time so it can't be used to tie up the server.
+async fn drain(req: Request<Incoming>) {
+    const DRAIN_LIMIT: u64 = 8 * 1024 * 1024;
+    if content_length(&req).is_none_or(|n| n > DRAIN_LIMIT) {
+        return;
+    }
+    let mut body = req.into_body();
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(_)) = body.frame().await {}
+    })
+    .await;
 }
 
 async fn handle(app: App, config: &Config, addr: SocketAddr, req: Request<Incoming>) -> Response<Body> {
@@ -74,7 +91,10 @@ async fn handle(app: App, config: &Config, addr: SocketAddr, req: Request<Incomi
     let ip = client_ip(req.headers(), req.extensions(), config.trust_proxy);
 
     let mut res = match protocol_guard(&req, config) {
-        Some(res) => res,
+        Some(res) => {
+            drain(req).await;
+            res
+        }
         None => app
             .oneshot(req.map(Body::new))
             .await

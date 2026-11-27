@@ -17,7 +17,6 @@ pub struct Config {
 
     pub jwt_secret: String,
     pub access_token_ttl: i64,
-    pub refresh_token_ttl: i64,
     pub argon2_memory_kib: u32,
     pub argon2_iterations: u32,
     pub argon2_parallelism: u32,
@@ -117,8 +116,6 @@ impl Config {
             database_url: var_or("DATABASE_URL", "postgresql://taskly:taskly@localhost:5432/taskly_rs"),
             jwt_secret,
             access_token_ttl: var_num("ACCESS_TOKEN_TTL", 15 * 60, 30, 24 * 3600, &mut errors),
-            refresh_token_ttl: var_num("REFRESH_TOKEN_TTL", 30 * 24 * 3600, 60, 365 * 24 * 3600, &mut errors),
-            // OWASP baseline for Argon2id: 19 MiB, 2 iterations, 1 lane.
             argon2_memory_kib: var_num("ARGON2_MEMORY_KIB", 19 * 1024, 8, 4 * 1024 * 1024, &mut errors),
             argon2_iterations: var_num("ARGON2_ITERATIONS", 2, 1, 100, &mut errors),
             argon2_parallelism: var_num("ARGON2_PARALLELISM", 1, 1, 64, &mut errors),

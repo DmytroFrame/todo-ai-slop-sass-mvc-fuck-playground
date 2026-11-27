@@ -5,12 +5,12 @@ use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post, put};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::error::ApiError;
 use crate::extract::client_ip;
-use crate::handlers::{account, auth, todos};
+use crate::handlers::{account, auth, sessions, todos};
 use crate::models::now_unix;
 use crate::state::AppState;
 
@@ -31,20 +31,28 @@ pub fn router(state: AppState) -> Router {
     let mut router = Router::new()
         .route("/healthz", get(account::healthz))
         .route("/api/v1/plans", get(account::plans))
-        .route("/api/v1/auth/logout", post(auth::logout))
-        .route("/api/v1/auth/logout-all", post(auth::logout_all))
+        .route("/api/v1/sessions", get(sessions::list).delete(sessions::delete_all))
+        .route("/api/v1/sessions/current", delete(sessions::delete_current))
+        .route("/api/v1/sessions/{id}", delete(sessions::delete_one))
+        .route("/api/v1/admin/users", get(sessions::admin_users))
+        .route(
+            "/api/v1/admin/users/{id}/sessions",
+            delete(sessions::admin_delete_user_sessions),
+        )
+        .route("/api/v1/admin/sessions", get(sessions::admin_sessions))
+        .route("/api/v1/admin/sessions/{id}", delete(sessions::admin_delete_session))
         .route("/api/v1/auth/resend-verification", post(auth::resend_verification))
         .route(
             "/api/v1/me",
             get(account::me).patch(account::me_update).delete(account::me_delete),
         )
         .route("/api/v1/me/password", post(account::me_password))
-        .route("/api/v1/me/plan", axum::routing::put(account::me_plan))
+        .route("/api/v1/me/plan", put(account::me_plan))
         .route(
             "/api/v1/me/tokens",
             get(account::tokens_list).post(account::tokens_create),
         )
-        .route("/api/v1/me/tokens/{id}", axum::routing::delete(account::tokens_delete))
+        .route("/api/v1/me/tokens/{id}", delete(account::tokens_delete))
         .route("/api/v1/todos", get(todos::list).post(todos::create))
         .route("/api/v1/todos/clear-completed", post(todos::clear_completed))
         .route(

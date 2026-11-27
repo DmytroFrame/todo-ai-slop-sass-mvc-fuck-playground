@@ -1,7 +1,8 @@
 //! Taskly API in Rust: same HTTP contract as the C implementation.
 //!
-//!     taskly-api serve     apply migrations and start the server (default)
-//!     taskly-api migrate   apply migrations and exit
+//!     taskly-api serve               apply migrations and start the server (default)
+//!     taskly-api migrate             apply migrations and exit
+//!     taskly-api make-admin <email>  grant admin rights to an existing user
 
 mod config;
 mod crypto;
@@ -10,6 +11,7 @@ mod extract;
 mod handlers;
 mod jwt;
 mod mailer;
+mod migrate;
 mod models;
 mod plans;
 mod ratelimit;
@@ -30,9 +32,14 @@ use crate::mailer::Mailer;
 use crate::state::AppState;
 
 fn main() -> ExitCode {
-    let command = std::env::args().nth(1).unwrap_or_else(|| "serve".into());
-    if command != "serve" && command != "migrate" {
-        eprintln!("usage: taskly-api [serve|migrate]");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let command = args.first().cloned().unwrap_or_else(|| "serve".into());
+    let valid = matches!(
+        (command.as_str(), args.len()),
+        ("serve" | "migrate", 0..=1) | ("make-admin", 2)
+    );
+    if !valid {
+        eprintln!("usage: taskly-api [serve | migrate | make-admin <email>]");
         return ExitCode::from(2);
     }
 
@@ -59,7 +66,7 @@ fn main() -> ExitCode {
         .build()
         .expect("failed to build tokio runtime");
 
-    match runtime.block_on(run(&command, config)) {
+    match runtime.block_on(run(&command, args.get(1).map(String::as_str), config)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!("{e}");
@@ -68,7 +75,7 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run(command: &str, config: Config) -> Result<(), String> {
+async fn run(command: &str, arg: Option<&str>, config: Config) -> Result<(), String> {
     let pool = PgPoolOptions::new()
         .max_connections(config.workers as u32)
         .after_connect(|conn, _| {
@@ -81,11 +88,23 @@ async fn run(command: &str, config: Config) -> Result<(), String> {
         .await
         .map_err(|e| format!("database connection failed: {e}"))?;
 
-    // sqlx takes a Postgres advisory lock, so concurrent replicas migrate safely.
-    sqlx::migrate!("./migrations")
-        .run(&pool)
-        .await
-        .map_err(|e| format!("migrations failed: {e}"))?;
+    if command == "make-admin" {
+        let email = arg.unwrap_or_default().trim().to_lowercase();
+        let updated = sqlx::query("UPDATE users SET is_admin = TRUE WHERE email = $1")
+            .bind(&email)
+            .execute(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        pool.close().await;
+        return if updated.rows_affected() == 1 {
+            println!("{email} is now an admin");
+            Ok(())
+        } else {
+            Err(format!("no user with email {email}"))
+        };
+    }
+
+    migrate::run(&pool).await?;
     if command == "migrate" {
         tracing::info!("migrations applied");
         return Ok(());

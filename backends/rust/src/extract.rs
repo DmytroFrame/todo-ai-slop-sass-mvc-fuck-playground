@@ -12,6 +12,7 @@ use crate::crypto::sha256_hex;
 use crate::error::{ApiError, ApiResult};
 use crate::jwt;
 use crate::models::User;
+use crate::session_alive;
 use crate::state::AppState;
 
 /// A JSON object body. An empty body counts as `{}`.
@@ -136,15 +137,6 @@ impl FromRequestParts<AppState> for Client {
     }
 }
 
-impl Client {
-    pub fn meta(&self) -> crate::models::ClientMeta<'_> {
-        crate::models::ClientMeta {
-            user_agent: &self.user_agent,
-            ip: &self.ip,
-        }
-    }
-}
-
 fn bearer(parts: &Parts) -> Option<&str> {
     let value = parts.headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let (scheme, token) = value.split_once(' ')?;
@@ -152,14 +144,26 @@ fn bearer(parts: &Parts) -> Option<&str> {
     (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
 
-async fn user_from_jwt(state: &AppState, token: &str) -> ApiResult<Option<User>> {
+/// A valid JWT is not enough: its session must still exist (ending a session revokes its tokens).
+async fn user_from_jwt(state: &AppState, token: &str) -> ApiResult<Option<(User, i64)>> {
     let Some(claims) = jwt::verify(token, &state.config.jwt_secret) else {
         return Ok(None);
     };
-    let Some(id) = claims.user_id() else { return Ok(None) };
-    let user = User::load(&state.db, id).await?;
-    // Password changes and logout-all bump token_version, killing old access tokens.
-    Ok(user.filter(|u| i64::from(u.token_version) == claims.tv))
+    let (Some(user_id), Some(session_id)) = (claims.user_id(), claims.session_id()) else {
+        return Ok(None);
+    };
+    let alive: Option<i32> = sqlx::query_scalar(concat!(
+        "SELECT 1 FROM sessions WHERE id = $1 AND user_id = $2 AND ",
+        session_alive!("")
+    ))
+    .bind(session_id)
+    .bind(user_id)
+    .fetch_optional(&state.db)
+    .await?;
+    if alive.is_none() {
+        return Ok(None);
+    }
+    Ok(User::load(&state.db, user_id).await?.map(|u| (u, session_id)))
 }
 
 async fn user_from_api_token(state: &AppState, token: &str) -> ApiResult<Option<User>> {
@@ -174,28 +178,47 @@ async fn user_from_api_token(state: &AppState, token: &str) -> ApiResult<Option<
     }
 }
 
-async fn authenticate(parts: &Parts, state: &AppState, allow_api_tokens: bool) -> ApiResult<User> {
-    const INVALID: &str = "Invalid or missing access token.";
-    let Some(token) = bearer(parts) else {
-        return Err(ApiError::unauthorized(INVALID));
+const INVALID: &str = "Invalid or missing access token.";
+
+/// JWT only: returns the user and the session of the token.
+async fn authenticate_session(parts: &Parts, state: &AppState) -> ApiResult<(User, i64)> {
+    let found = match bearer(parts) {
+        Some(token) if !token.starts_with("tk_") => user_from_jwt(state, token).await?,
+        _ => None,
     };
-    let user = match (token.starts_with("tk_"), allow_api_tokens) {
-        (true, true) => user_from_api_token(state, token).await?,
-        (true, false) => None,
-        (false, _) => user_from_jwt(state, token).await?,
-    };
-    user.filter(|u| u.is_active)
+    found
+        .filter(|(u, _)| u.is_active)
         .ok_or_else(|| ApiError::unauthorized(INVALID))
 }
 
-/// Account endpoints: JWT access token only.
-pub struct SessionUser(pub User);
+/// Account, session and admin endpoints: a JWT whose session is alive.
+pub struct SessionUser(pub User, pub i64);
 
 impl FromRequestParts<AppState> for SessionUser {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        authenticate(parts, state, false).await.map(SessionUser)
+        let (user, session_id) = authenticate_session(parts, state).await?;
+        Ok(SessionUser(user, session_id))
+    }
+}
+
+/// Admin endpoints: like `SessionUser`, and `users.is_admin`.
+pub struct AdminUser;
+
+impl FromRequestParts<AppState> for AdminUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let (user, _) = authenticate_session(parts, state).await?;
+        if !user.is_admin {
+            return Err(ApiError::code(
+                StatusCode::FORBIDDEN,
+                "admin_required",
+                "Administrator access required.",
+            ));
+        }
+        Ok(AdminUser)
     }
 }
 
@@ -206,7 +229,14 @@ impl FromRequestParts<AppState> for VerifiedUser {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        let user = authenticate(parts, state, true).await?;
+        let user = match bearer(parts) {
+            Some(token) if token.starts_with("tk_") => user_from_api_token(state, token).await?,
+            Some(_) => authenticate_session(parts, state).await.ok().map(|(u, _)| u),
+            None => None,
+        };
+        let user = user
+            .filter(|u| u.is_active)
+            .ok_or_else(|| ApiError::unauthorized(INVALID))?;
         if !user.email_verified {
             return Err(ApiError::code(
                 StatusCode::FORBIDDEN,

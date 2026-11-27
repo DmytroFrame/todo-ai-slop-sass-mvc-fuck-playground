@@ -10,28 +10,34 @@ use std::collections::HashMap;
 
 use crate::error::{ApiError, ApiResult, FieldErrors};
 use crate::extract::{JsonBody, VerifiedUser};
-use crate::plans;
+use crate::handlers::{like_pattern, paging, parse_id};
 use crate::state::AppState;
 use crate::validate;
+use crate::{plans, sql_ts};
 
 const MAX_TITLE: usize = 200;
 const MAX_NOTES: usize = 10_000;
-const DEFAULT_PAGE_SIZE: i64 = 50;
-const MAX_PAGE_SIZE: i64 = 100;
 const WRITABLE_FIELDS: &[&str] = &["title", "notes", "priority", "due_date", "is_done"];
 const PRIORITY_NAMES: [&str; 3] = ["low", "medium", "high"];
 
 macro_rules! todo_columns {
     () => {
-        "id, title, notes, priority, to_char(due_date, 'YYYY-MM-DD') AS due_date, is_done, \
-         to_char(completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS completed_at, \
-         to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at, \
-         to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS updated_at"
+        concat!(
+            "id, title, notes, priority, to_char(due_date, 'YYYY-MM-DD') AS due_date, is_done, ",
+            sql_ts!("completed_at"),
+            " AS completed_at, ",
+            sql_ts!("created_at"),
+            " AS created_at, ",
+            sql_ts!("updated_at"),
+            " AS updated_at"
+        )
     };
 }
 
 /// Same ordering as the Django and C apps.
-const TODO_ORDER: &str = "ORDER BY is_done, priority DESC, due_date ASC NULLS LAST, created_at DESC, id DESC";
+// Qualified: the selected text aliases must not be sorted on.
+const TODO_ORDER: &str =
+    "ORDER BY todos.is_done, todos.priority DESC, todos.due_date ASC NULLS LAST, todos.created_at DESC, todos.id DESC";
 
 #[derive(FromRow)]
 struct TodoRow {
@@ -134,13 +140,6 @@ impl TodoInput {
     }
 }
 
-fn parse_id(raw: &str) -> ApiResult<i64> {
-    raw.parse::<i64>()
-        .ok()
-        .filter(|id| *id > 0)
-        .ok_or_else(ApiError::not_found)
-}
-
 /// Status filter → SQL condition (constant strings only, never user input).
 fn status_condition(status: Option<&str>) -> Option<&'static str> {
     match status.unwrap_or("all") {
@@ -149,30 +148,6 @@ fn status_condition(status: Option<&str>) -> Option<&'static str> {
         "done" => Some("is_done"),
         "overdue" => Some("NOT is_done AND due_date < CURRENT_DATE"),
         _ => None,
-    }
-}
-
-/// Escape LIKE metacharacters so the search is a plain substring match.
-fn like_pattern(q: &str) -> String {
-    let mut out = String::with_capacity(q.len() + 2);
-    out.push('%');
-    for c in q.chars() {
-        if matches!(c, '%' | '_' | '\\') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out.push('%');
-    out
-}
-
-fn query_int(params: &HashMap<String, String>, name: &str, default: i64, min: i64, max: i64) -> ApiResult<i64> {
-    match params.get(name) {
-        None => Ok(default),
-        Some(raw) => raw
-            .parse::<i64>()
-            .map(|v| v.clamp(min, max))
-            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "limit and offset must be integers.")),
     }
 }
 
@@ -186,8 +161,7 @@ pub async fn list(
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "Invalid status filter.")
             .with_extra("allowed", json!(["all", "active", "done", "overdue"])));
     };
-    let limit = query_int(&params, "limit", DEFAULT_PAGE_SIZE, 1, MAX_PAGE_SIZE)?;
-    let offset = query_int(&params, "offset", 0, 0, 1_000_000_000)?;
+    let (limit, offset) = paging(&params)?;
     let pattern = like_pattern(params.get("q").map(String::as_str).unwrap_or(""));
 
     // Audited: `condition` comes from the constant whitelist in status_condition();

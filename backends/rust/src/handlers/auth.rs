@@ -1,8 +1,8 @@
-//! Signup, login, refresh/logout, email verification and password reset.
+//! Signup, login, session refresh, email verification and password reset.
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use serde_json::json;
 use sqlx::PgConnection;
@@ -10,10 +10,9 @@ use sqlx::PgConnection;
 use crate::crypto::{random_token, sha256_hex};
 use crate::error::{ApiError, ApiResult, is_unique_violation};
 use crate::extract::{Client, JsonBody, SessionUser};
-use crate::models::{User, issue_session, revoke_all_sessions};
-use crate::session::SessionMode;
+use crate::models::User;
 use crate::state::AppState;
-use crate::{user_columns, validate};
+use crate::{session, session_alive, user_columns, validate};
 
 const PURPOSE_VERIFY: &str = "verify_email";
 const PURPOSE_RESET: &str = "password_reset";
@@ -66,7 +65,7 @@ async fn send_verification_email(state: &AppState, conn: &mut PgConnection, user
 }
 
 /// POST /auth/signup {email, password, full_name?}
-pub async fn signup(State(state): State<AppState>, client: Client, mode: SessionMode, body: JsonBody) -> ApiResult {
+pub async fn signup(State(state): State<AppState>, client: Client, body: JsonBody) -> ApiResult {
     body.allow(&["email", "password", "full_name"])?;
     let email_raw = body.required_str("email")?;
     let password = body.required_str("password")?;
@@ -102,12 +101,13 @@ pub async fn signup(State(state): State<AppState>, client: Client, mode: Session
     };
 
     send_verification_email(&state, &mut conn, &user).await?;
-    let session = issue_session(&state, &mut *conn, &user, &client.meta()).await?;
-    Ok(mode.respond(StatusCode::CREATED, session, &state.config))
+    let (body, refresh) = session::start(&mut conn, &user, &client, &state.config).await?;
+    let res = (StatusCode::CREATED, Json(body)).into_response();
+    Ok(session::with_cookie(res, Some(&refresh), &state.config))
 }
 
 /// POST /auth/login {email, password}
-pub async fn login(State(state): State<AppState>, client: Client, mode: SessionMode, body: JsonBody) -> ApiResult {
+pub async fn login(State(state): State<AppState>, client: Client, body: JsonBody) -> ApiResult {
     body.allow(&["email", "password"])?;
     let email = body.required_str("email")?.trim().to_lowercase();
     let password = body.required_str("password")?;
@@ -140,72 +140,93 @@ pub async fn login(State(state): State<AppState>, client: Client, mode: SessionM
         .bind(user.id)
         .execute(&state.db)
         .await?;
-    let session = issue_session(&state, &state.db, &user, &client.meta()).await?;
-    Ok(mode.respond(StatusCode::OK, session, &state.config))
+    let mut conn = state.db.acquire().await?;
+    let (body, refresh) = session::start(&mut conn, &user, &client, &state.config).await?;
+    Ok(session::with_cookie(
+        Json(body).into_response(),
+        Some(&refresh),
+        &state.config,
+    ))
 }
 
-/// POST /auth/refresh {refresh_token}: rotate the refresh token.
-pub async fn refresh(State(state): State<AppState>, client: Client, mode: SessionMode, body: JsonBody) -> ApiResult {
-    body.allow(&["refresh_token"])?;
-    let hash = sha256_hex(&mode.refresh_token(&body)?);
-    // A dead session cookie is expired in the browser too.
-    let invalid = || {
-        mode.clear_on(
-            ApiError::new(StatusCode::UNAUTHORIZED, "Invalid refresh token."),
-            &state.config,
-        )
+fn refresh_rejected(state: &AppState) -> ApiError {
+    // Make the browser drop a dead cookie.
+    let cookie = session::cookie(None, &state.config);
+    ApiError::new(StatusCode::UNAUTHORIZED, "Invalid or expired session.")
+        .with_header(header::SET_COOKIE, cookie.to_str().unwrap_or_default())
+}
+
+/// POST /auth/refresh (cookie only): rotate the session's refresh token.
+/// Presenting the previous token again means it was copied: the session ends.
+pub async fn refresh(State(state): State<AppState>, client: Client, headers: HeaderMap, body: JsonBody) -> ApiResult {
+    let csrf = headers
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if csrf.is_empty() {
+        return Err(ApiError::code(
+            StatusCode::FORBIDDEN,
+            "csrf_check_failed",
+            "Missing X-Requested-With header.",
+        ));
+    }
+    body.allow(&[])?;
+    let Some(token) = session::cookie_value(&headers) else {
+        return Err(refresh_rejected(&state));
     };
+    let hash = sha256_hex(&token);
 
     let mut tx = state.db.begin().await?;
-    let row: Option<(i64, i64, bool, bool)> = sqlx::query_as(
-        "SELECT id, user_id, revoked_at IS NOT NULL, expires_at < now() \
-         FROM refresh_tokens WHERE token_hash = $1 FOR UPDATE",
-    )
+    let row: Option<(i64, i64, bool)> = sqlx::query_as(concat!(
+        "SELECT s.id, s.user_id, (",
+        session_alive!("s."),
+        ") AND u.is_active FROM sessions s JOIN users u ON u.id = s.user_id \
+         WHERE s.refresh_token_hash = $1 FOR UPDATE OF s"
+    ))
     .bind(&hash)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((token_id, user_id, revoked, expired)) = row else {
-        return Err(invalid());
-    };
 
-    if revoked {
-        // A rotated token was replayed: assume theft and end every session of this user.
-        tracing::warn!("refresh token reuse detected for user {user_id}, revoking all sessions");
-        revoke_all_sessions(&mut tx, user_id).await?;
+    let Some((session_id, user_id, alive)) = row else {
+        // Not the current token. If it is the previous one, the token was copied.
+        let replayed: Option<(i64, i64)> =
+            sqlx::query_as("DELETE FROM sessions WHERE previous_refresh_token_hash = $1 RETURNING id, user_id")
+                .bind(&hash)
+                .fetch_optional(&mut *tx)
+                .await?;
         tx.commit().await?;
-        return Err(invalid());
-    }
-    let user = match User::load(&mut *tx, user_id).await? {
-        Some(u) if u.is_active && !expired => u,
-        _ => return Err(invalid()),
+        if let Some((sid, uid)) = replayed {
+            tracing::warn!("refresh token replay for user {uid}: ended session {sid}");
+        }
+        return Err(refresh_rejected(&state));
     };
+    if !alive {
+        sqlx::query("DELETE FROM sessions WHERE id = $1")
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Err(refresh_rejected(&state));
+    }
 
-    sqlx::query("UPDATE refresh_tokens SET revoked_at = now() WHERE id = $1")
-        .bind(token_id)
-        .execute(&mut *tx)
-        .await?;
-    let session = issue_session(&state, &mut *tx, &user, &client.meta()).await?;
+    let fresh = random_token("rt_");
+    sqlx::query(
+        "UPDATE sessions SET previous_refresh_token_hash = refresh_token_hash, refresh_token_hash = $2, \
+         last_used_at = now(), user_agent = $3, ip = $4 WHERE id = $1",
+    )
+    .bind(session_id)
+    .bind(sha256_hex(&fresh))
+    .bind(session::user_agent(&client))
+    .bind(&client.ip)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
-    Ok(mode.respond(StatusCode::OK, session, &state.config))
-}
-
-/// POST /auth/logout {refresh_token}
-pub async fn logout(State(state): State<AppState>, mode: SessionMode, body: JsonBody) -> ApiResult {
-    body.allow(&["refresh_token"])?;
-    let hash = sha256_hex(&mode.refresh_token(&body)?);
-    sqlx::query("UPDATE refresh_tokens SET revoked_at = now() WHERE token_hash = $1 AND revoked_at IS NULL")
-        .bind(hash)
-        .execute(&state.db)
-        .await?;
-    Ok(mode.clear(StatusCode::NO_CONTENT.into_response(), &state.config))
-}
-
-/// POST /auth/logout-all: revoke every refresh token and outstanding access token.
-pub async fn logout_all(State(state): State<AppState>, SessionUser(user): SessionUser, mode: SessionMode) -> ApiResult {
-    let mut tx = state.db.begin().await?;
-    revoke_all_sessions(&mut tx, user.id).await?;
-    tx.commit().await?;
-    Ok(mode.clear(StatusCode::NO_CONTENT.into_response(), &state.config))
+    let body = session::access_json(user_id, session_id, &state.config);
+    Ok(session::with_cookie(
+        Json(body).into_response(),
+        Some(&fresh),
+        &state.config,
+    ))
 }
 
 /// Mark a one-time email token used; returns its user id if it was valid.
@@ -248,7 +269,7 @@ pub async fn verify_email(State(state): State<AppState>, body: JsonBody) -> ApiR
 }
 
 /// POST /auth/resend-verification
-pub async fn resend_verification(State(state): State<AppState>, SessionUser(user): SessionUser) -> ApiResult {
+pub async fn resend_verification(State(state): State<AppState>, SessionUser(user, _): SessionUser) -> ApiResult {
     if user.email_verified {
         return Err(ApiError::code(
             StatusCode::BAD_REQUEST,
@@ -330,7 +351,15 @@ pub async fn password_reset_confirm(State(state): State<AppState>, body: JsonBod
         .bind(PURPOSE_RESET)
         .execute(&mut *tx)
         .await?;
-    revoke_all_sessions(&mut tx, user_id).await?;
+    // Whoever knew the old password may be signed in somewhere: end every session.
+    sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT.into_response())
+    Ok(session::with_cookie(
+        StatusCode::NO_CONTENT.into_response(),
+        None,
+        &state.config,
+    ))
 }

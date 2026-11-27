@@ -1,109 +1,107 @@
-//! Browser sessions (cookie mode), identical to the C API.
-//!
-//! A client opts in with the header `X-Session-Mode: cookie`. The refresh token
-//! then travels only in an httpOnly, SameSite=Strict cookie scoped to the auth
-//! endpoints. Browsers can't send that header cross-site without a CORS preflight,
-//! so it doubles as CSRF protection. Without the header the cookie is ignored.
+//! Sessions (spec/README.md §1): one `sessions` row per signed-in device; the
+//! refresh token travels only in an httpOnly SameSite=Strict cookie that browsers
+//! send to POST /api/v1/auth/refresh and nowhere else.
 
-use std::convert::Infallible;
-
-use axum::Json;
-use axum::extract::FromRequestParts;
-use axum::http::request::Parts;
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
-use serde_json::Value;
+use axum::http::{HeaderMap, HeaderValue, header};
+use axum::response::Response;
+use serde_json::{Value, json};
+use sqlx::PgConnection;
 
 use crate::config::Config;
-use crate::error::{ApiError, ApiResult};
-use crate::extract::JsonBody;
-use crate::state::AppState;
+use crate::crypto::{random_token, sha256_hex};
+use crate::extract::Client;
+use crate::jwt;
+use crate::models::{User, now_unix};
 
 const COOKIE_NAME: &str = "taskly_refresh";
-const COOKIE_PATH: &str = "/api/v1/auth";
+const COOKIE_PATH: &str = "/api/v1/auth/refresh";
+const COOKIE_MAX_AGE: i64 = 365 * 24 * 3600;
 
-pub struct SessionMode {
-    pub cookie: bool,
-    cookie_value: Option<String>,
+/// SQL condition "this session is still alive" for a table alias prefix (`""` or `"s."`).
+#[macro_export]
+macro_rules! session_alive {
+    ($prefix:literal) => {
+        concat!($prefix, "last_used_at > now() - interval '365 days'")
+    };
 }
 
-impl FromRequestParts<AppState> for SessionMode {
-    type Rejection = Infallible;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &AppState) -> Result<Self, Infallible> {
-        let cookie = parts
-            .headers
-            .get("x-session-mode")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("cookie"));
-        let cookie_value = cookie
-            .then(|| {
-                parts
-                    .headers
-                    .get_all(header::COOKIE)
-                    .iter()
-                    .filter_map(|v| v.to_str().ok())
-                    .flat_map(|v| v.split(';'))
-                    .filter_map(|pair| pair.trim().split_once('='))
-                    .find(|(name, value)| *name == COOKIE_NAME && !value.is_empty())
-                    .map(|(_, value)| value.to_owned())
-            })
-            .flatten();
-        Ok(SessionMode { cookie, cookie_value })
-    }
-}
-
-fn cookie_header(value: &str, max_age: i64, config: &Config) -> String {
+/// `Set-Cookie` for the refresh token; `None` expires it.
+pub fn cookie(token: Option<&str>, config: &Config) -> HeaderValue {
     let secure = if config.cookie_secure { "; Secure" } else { "" };
-    format!("{COOKIE_NAME}={value}; Path={COOKIE_PATH}; Max-Age={max_age}; HttpOnly; SameSite=Strict{secure}")
+    let (value, max_age) = match token {
+        Some(t) => (t, COOKIE_MAX_AGE),
+        None => ("", 0),
+    };
+    HeaderValue::from_str(&format!(
+        "{COOKIE_NAME}={value}; Path={COOKIE_PATH}; Max-Age={max_age}; HttpOnly; SameSite=Strict{secure}"
+    ))
+    .expect("cookie values are header-safe")
 }
 
-impl SessionMode {
-    /// Refresh token from the body or, in cookie mode, from the cookie.
-    pub fn refresh_token(&self, body: &JsonBody) -> ApiResult<String> {
-        if let Some(token) = body.str("refresh_token")? {
-            return Ok(token.to_owned());
-        }
-        if !self.cookie {
-            return Err(ApiError::field("refresh_token", "This field is required."));
-        }
-        self.cookie_value
-            .clone()
-            .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "Invalid refresh token."))
-    }
+/// Attach the refresh cookie (or its expiry) to a response.
+pub fn with_cookie(mut res: Response, token: Option<&str>, config: &Config) -> Response {
+    res.headers_mut().append(header::SET_COOKIE, cookie(token, config));
+    res
+}
 
-    /// Respond with a session; in cookie mode the refresh token moves into the cookie.
-    pub fn respond(&self, status: StatusCode, mut session: Value, config: &Config) -> Response {
-        let refresh = match (self.cookie, session.as_object_mut()) {
-            (true, Some(map)) => map.remove("refresh_token"),
-            _ => None,
-        };
-        let mut res = (status, Json(session)).into_response();
-        if let Some(Value::String(token)) = refresh {
-            let cookie = cookie_header(&token, config.refresh_token_ttl, config);
-            if let Ok(v) = HeaderValue::from_str(&cookie) {
-                res.headers_mut().append(header::SET_COOKIE, v);
-            }
-        }
-        res
-    }
+/// The refresh token from the request's cookies.
+pub fn cookie_value(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(name, value)| *name == COOKIE_NAME && !value.is_empty())
+        .map(|(_, value)| value.to_owned())
+}
 
-    /// Expire the cookie on `res` (cookie mode only).
-    pub fn clear(&self, mut res: Response, config: &Config) -> Response {
-        if self.cookie
-            && let Ok(v) = HeaderValue::from_str(&cookie_header("", 0, config))
-        {
-            res.headers_mut().append(header::SET_COOKIE, v);
-        }
-        res
-    }
+/// `{access_token, token_type, expires_in, session_id}`.
+pub fn access_json(user_id: i64, session_id: i64, config: &Config) -> Value {
+    let ttl = config.access_token_ttl;
+    json!({
+        "access_token": jwt::sign(user_id, session_id, now_unix(), ttl, &config.jwt_secret),
+        "token_type": "Bearer",
+        "expires_in": ttl,
+        "session_id": session_id,
+    })
+}
 
-    /// Same as `clear`, for error responses.
-    pub fn clear_on(&self, err: ApiError, config: &Config) -> ApiError {
-        if self.cookie {
-            err.with_header(header::SET_COOKIE, &cookie_header("", 0, config))
-        } else {
-            err
-        }
-    }
+pub fn user_agent(client: &Client) -> String {
+    client.user_agent.chars().take(255).collect()
+}
+
+pub async fn purge_expired(conn: &mut PgConnection, user_id: i64) -> sqlx::Result<()> {
+    sqlx::query(concat!(
+        "DELETE FROM sessions WHERE user_id = $1 AND NOT (",
+        session_alive!(""),
+        ")"
+    ))
+    .bind(user_id)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// Create a session (login/signup). Returns the response JSON and the refresh token for the cookie.
+pub async fn start(
+    conn: &mut PgConnection,
+    user: &User,
+    client: &Client,
+    config: &Config,
+) -> sqlx::Result<(Value, String)> {
+    purge_expired(conn, user.id).await?;
+    let refresh = random_token("rt_");
+    let session_id: i64 = sqlx::query_scalar(
+        "INSERT INTO sessions (user_id, refresh_token_hash, user_agent, ip) VALUES ($1, $2, $3, $4) RETURNING id",
+    )
+    .bind(user.id)
+    .bind(sha256_hex(&refresh))
+    .bind(user_agent(client))
+    .bind(&client.ip)
+    .fetch_one(&mut *conn)
+    .await?;
+    let mut body = access_json(user.id, session_id, config);
+    body["user"] = user.to_json();
+    Ok((body, refresh))
 }

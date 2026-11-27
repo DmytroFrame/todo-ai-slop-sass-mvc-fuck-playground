@@ -10,11 +10,11 @@ use sqlx::FromRow;
 
 use crate::crypto::{random_token, sha256_hex};
 use crate::error::{ApiError, ApiResult};
-use crate::extract::{Client, JsonBody, SessionUser};
-use crate::models::{User, issue_session};
-use crate::session::SessionMode;
+use crate::extract::{JsonBody, SessionUser};
+use crate::models::User;
 use crate::state::AppState;
 use crate::{plans, user_columns, validate};
+use crate::{session, session_alive};
 
 pub async fn healthz(State(state): State<AppState>) -> Response {
     let ok = sqlx::query("SELECT 1").execute(&state.db).await.is_ok();
@@ -35,16 +35,19 @@ pub async fn plans() -> Json<Value> {
 }
 
 async fn me_json(state: &AppState, user: &User) -> ApiResult<Value> {
-    let (todos, tokens): (i64, i64) = sqlx::query_as(
+    let (todos, tokens, sessions): (i64, i64, i64) = sqlx::query_as(concat!(
         "SELECT (SELECT count(*) FROM todos WHERE owner_id = $1), \
-                (SELECT count(*) FROM api_tokens WHERE user_id = $1)",
-    )
+                (SELECT count(*) FROM api_tokens WHERE user_id = $1), \
+                (SELECT count(*) FROM sessions WHERE user_id = $1 AND ",
+        session_alive!(""),
+        ")"
+    ))
     .bind(user.id)
     .fetch_one(&state.db)
     .await?;
     let mut body = user.to_json();
     body["subscription"] = plans::get(&user.plan).to_json();
-    body["usage"] = json!({ "todos": todos, "api_tokens": tokens });
+    body["usage"] = json!({ "todos": todos, "api_tokens": tokens, "sessions": sessions });
     Ok(body)
 }
 
@@ -60,12 +63,12 @@ async fn check_password(state: &AppState, user_id: i64, password: &str) -> ApiRe
 }
 
 /// GET /me
-pub async fn me(State(state): State<AppState>, SessionUser(user): SessionUser) -> ApiResult {
+pub async fn me(State(state): State<AppState>, SessionUser(user, _): SessionUser) -> ApiResult {
     Ok(Json(me_json(&state, &user).await?).into_response())
 }
 
 /// PATCH /me {full_name}
-pub async fn me_update(State(state): State<AppState>, SessionUser(user): SessionUser, body: JsonBody) -> ApiResult {
+pub async fn me_update(State(state): State<AppState>, SessionUser(user, _): SessionUser, body: JsonBody) -> ApiResult {
     body.allow(&["full_name"])?;
     let user = match body.str("full_name")? {
         None => user,
@@ -92,45 +95,46 @@ pub async fn me_update(State(state): State<AppState>, SessionUser(user): Session
 /// POST /me/password {current_password, new_password}: returns a fresh session.
 pub async fn me_password(
     State(state): State<AppState>,
-    SessionUser(user): SessionUser,
-    client: Client,
-    mode: SessionMode,
+    SessionUser(user, current_session): SessionUser,
     body: JsonBody,
 ) -> ApiResult {
-    body.allow(&["current_password", "new_password"])?;
+    body.allow(&["current_password", "new_password", "sign_out_other_sessions"])?;
     let current = body.required_str("current_password")?;
     let new_password = body.required_str("new_password")?;
+    let sign_out = match body.get("sign_out_other_sessions") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(ApiError::field("sign_out_other_sessions", "Must be a boolean.")),
+    };
     if !check_password(&state, user.id, current).await? {
         return Err(ApiError::field("current_password", "Incorrect password."));
     }
     validate::password(new_password, Some(&user.email)).map_err(|e| ApiError::field("new_password", e))?;
 
+    // The current session stays signed in; other sessions end only when asked.
     let hash = state.hash_password(new_password).await;
     let mut tx = state.db.begin().await?;
-    sqlx::query("UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL")
+    sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
         .bind(user.id)
+        .bind(hash)
         .execute(&mut *tx)
         .await?;
-    let updated: User = sqlx::query_as(concat!(
-        "UPDATE users SET password_hash = $2, token_version = token_version + 1 WHERE id = $1 RETURNING ",
-        user_columns!()
-    ))
-    .bind(user.id)
-    .bind(hash)
-    .fetch_one(&mut *tx)
-    .await?;
-    let session = issue_session(&state, &mut *tx, &updated, &client.meta()).await?;
+    let signed_out = if sign_out {
+        sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND id <> $2")
+            .bind(user.id)
+            .bind(current_session)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+    } else {
+        0
+    };
     tx.commit().await?;
-    Ok(mode.respond(StatusCode::OK, session, &state.config))
+    Ok(Json(json!({ "signed_out_sessions": signed_out })).into_response())
 }
 
 /// DELETE /me {password}
-pub async fn me_delete(
-    State(state): State<AppState>,
-    SessionUser(user): SessionUser,
-    mode: SessionMode,
-    body: JsonBody,
-) -> ApiResult {
+pub async fn me_delete(State(state): State<AppState>, SessionUser(user, _): SessionUser, body: JsonBody) -> ApiResult {
     body.allow(&["password"])?;
     let password = body.required_str("password")?;
     if !check_password(&state, user.id, password).await? {
@@ -140,11 +144,15 @@ pub async fn me_delete(
         .bind(user.id)
         .execute(&state.db)
         .await?;
-    Ok(mode.clear(StatusCode::NO_CONTENT.into_response(), &state.config))
+    Ok(session::with_cookie(
+        StatusCode::NO_CONTENT.into_response(),
+        None,
+        &state.config,
+    ))
 }
 
 /// PUT /me/plan {plan} — manual switch until a payment provider is wired in.
-pub async fn me_plan(State(state): State<AppState>, SessionUser(user): SessionUser, body: JsonBody) -> ApiResult {
+pub async fn me_plan(State(state): State<AppState>, SessionUser(user, _): SessionUser, body: JsonBody) -> ApiResult {
     body.allow(&["plan"])?;
     let code = body.required_str("plan")?;
     if plans::find(code).is_none() {
@@ -191,7 +199,7 @@ impl TokenRow {
 }
 
 /// GET /me/tokens
-pub async fn tokens_list(State(state): State<AppState>, SessionUser(user): SessionUser) -> ApiResult {
+pub async fn tokens_list(State(state): State<AppState>, SessionUser(user, _): SessionUser) -> ApiResult {
     let rows: Vec<TokenRow> = sqlx::query_as(concat!(
         "SELECT ",
         token_columns!(),
@@ -204,7 +212,11 @@ pub async fn tokens_list(State(state): State<AppState>, SessionUser(user): Sessi
 }
 
 /// POST /me/tokens {name}: the raw key is returned once and never stored.
-pub async fn tokens_create(State(state): State<AppState>, SessionUser(user): SessionUser, body: JsonBody) -> ApiResult {
+pub async fn tokens_create(
+    State(state): State<AppState>,
+    SessionUser(user, _): SessionUser,
+    body: JsonBody,
+) -> ApiResult {
     body.allow(&["name"])?;
     let name = body.required_str("name")?.trim();
     if name.is_empty() || name.chars().count() > 100 {
@@ -251,7 +263,7 @@ pub async fn tokens_create(State(state): State<AppState>, SessionUser(user): Ses
 /// DELETE /me/tokens/{id}
 pub async fn tokens_delete(
     State(state): State<AppState>,
-    SessionUser(user): SessionUser,
+    SessionUser(user, _): SessionUser,
     Path(id): Path<String>,
 ) -> ApiResult {
     let id: i64 = id.parse().ok().filter(|v| *v > 0).ok_or_else(ApiError::not_found)?;

@@ -1,19 +1,29 @@
-//! Users and sessions.
+//! Users.
 
 use serde_json::{Value, json};
 use sqlx::{FromRow, PgExecutor};
 
-use crate::crypto::{random_token, sha256_hex};
-use crate::error::ApiResult;
-use crate::jwt;
-use crate::state::AppState;
+/// Render a timestamp column the way the spec requires (`YYYY-MM-DDTHH:MM:SSZ`).
+#[macro_export]
+macro_rules! sql_ts {
+    ($expr:literal) => {
+        concat!(
+            "to_char((",
+            $expr,
+            ") AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"
+        )
+    };
+}
 
-/// Columns for `User`; timestamps are rendered by Postgres exactly like the C API does.
+/// Columns for `User`.
 #[macro_export]
 macro_rules! user_columns {
     () => {
-        "id, email, full_name, email_verified, plan, is_active, token_version, \
-         to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at"
+        concat!(
+            "id, email, full_name, email_verified, plan, is_admin, is_active, ",
+            $crate::sql_ts!("created_at"),
+            " AS created_at"
+        )
     };
 }
 
@@ -24,8 +34,8 @@ pub struct User {
     pub full_name: String,
     pub email_verified: bool,
     pub plan: String,
+    pub is_admin: bool,
     pub is_active: bool,
-    pub token_version: i32,
     pub created_at: String,
 }
 
@@ -44,6 +54,7 @@ impl User {
             "full_name": self.full_name,
             "email_verified": self.email_verified,
             "plan": self.plan,
+            "is_admin": self.is_admin,
             "created_at": self.created_at,
         })
     }
@@ -54,60 +65,4 @@ pub fn now_unix() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
-}
-
-pub struct ClientMeta<'a> {
-    pub user_agent: &'a str,
-    pub ip: &'a str,
-}
-
-/// Store a new refresh token and sign an access token; returns the session JSON.
-pub async fn issue_session<'e>(
-    state: &AppState,
-    db: impl PgExecutor<'e>,
-    user: &User,
-    meta: &ClientMeta<'_>,
-) -> ApiResult<Value> {
-    let refresh = random_token("rt_");
-    let user_agent: String = meta.user_agent.chars().take(255).collect();
-    sqlx::query(
-        "INSERT INTO refresh_tokens(user_id, token_hash, expires_at, user_agent, ip) \
-         VALUES ($1, $2, now() + make_interval(secs => $3), $4, $5)",
-    )
-    .bind(user.id)
-    .bind(sha256_hex(&refresh))
-    .bind(state.config.refresh_token_ttl as f64)
-    .bind(user_agent)
-    .bind(meta.ip)
-    .execute(db)
-    .await?;
-
-    let ttl = state.config.access_token_ttl;
-    let access = jwt::sign(
-        user.id,
-        user.token_version.into(),
-        now_unix(),
-        ttl,
-        &state.config.jwt_secret,
-    );
-    Ok(json!({
-        "access_token": access,
-        "token_type": "Bearer",
-        "expires_in": ttl,
-        "refresh_token": refresh,
-        "user": user.to_json(),
-    }))
-}
-
-/// Revoke every refresh token and invalidate outstanding access tokens.
-pub async fn revoke_all_sessions(conn: &mut sqlx::PgConnection, user_id: i64) -> sqlx::Result<()> {
-    sqlx::query("UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL")
-        .bind(user_id)
-        .execute(&mut *conn)
-        .await?;
-    sqlx::query("UPDATE users SET token_version = token_version + 1 WHERE id = $1")
-        .bind(user_id)
-        .execute(&mut *conn)
-        .await?;
-    Ok(())
 }

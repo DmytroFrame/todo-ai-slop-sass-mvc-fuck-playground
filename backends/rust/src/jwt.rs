@@ -8,9 +8,10 @@ const MAX_TOKEN_LEN: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Claims {
+    /// User id, as a string.
     pub sub: String,
-    /// Must match `users.token_version`; bumped on password change and logout-all.
-    pub tv: i64,
+    /// Session id, as a string; the token is valid only while that session exists.
+    pub sid: String,
     pub iat: i64,
     pub exp: i64,
     pub typ: String,
@@ -20,12 +21,16 @@ impl Claims {
     pub fn user_id(&self) -> Option<i64> {
         self.sub.parse().ok()
     }
+
+    pub fn session_id(&self) -> Option<i64> {
+        self.sid.parse().ok()
+    }
 }
 
-pub fn sign(user_id: i64, token_version: i64, now: i64, ttl: i64, secret: &str) -> String {
+pub fn sign(user_id: i64, session_id: i64, now: i64, ttl: i64, secret: &str) -> String {
     let claims = Claims {
         sub: user_id.to_string(),
-        tv: token_version,
+        sid: session_id.to_string(),
         iat: now,
         exp: now + ttl,
         typ: TOKEN_TYPE.into(),
@@ -41,7 +46,7 @@ pub fn verify(token: &str, secret: &str) -> Option<Claims> {
     }
     let mut validation = Validation::new(Algorithm::HS256);
     validation.leeway = 0;
-    validation.set_required_spec_claims(&["exp", "sub"]);
+    validation.set_required_spec_claims(&["exp", "sub", "sid"]);
     let key = DecodingKey::from_secret(secret.as_bytes()).ok()?;
     let data = decode::<Claims>(token, &key, &validation).ok()?;
     (data.claims.typ == TOKEN_TYPE).then_some(data.claims)
@@ -66,7 +71,7 @@ mod tests {
     fn roundtrip() {
         let token = sign(42, 3, now(), 60, SECRET);
         let claims = verify(&token, SECRET).unwrap();
-        assert_eq!((claims.user_id(), claims.tv), (Some(42), 3));
+        assert_eq!((claims.user_id(), claims.session_id()), (Some(42), Some(3)));
     }
 
     #[test]
@@ -76,7 +81,7 @@ mod tests {
 
         let token = sign(1, 0, now(), 60, SECRET);
         let mut parts: Vec<String> = token.split('.').map(String::from).collect();
-        let forged = format!(r#"{{"sub":"2","tv":0,"iat":0,"exp":{},"typ":"access"}}"#, now() + 60);
+        let forged = format!(r#"{{"sub":"2","sid":"1","iat":0,"exp":{},"typ":"access"}}"#, now() + 60);
         parts[1] = URL_SAFE_NO_PAD.encode(forged);
         assert!(verify(&parts.join("."), SECRET).is_none());
     }
@@ -85,7 +90,7 @@ mod tests {
     fn rejects_alg_none_and_garbage() {
         let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
         let body = URL_SAFE_NO_PAD.encode(format!(
-            r#"{{"sub":"1","tv":0,"iat":0,"exp":{},"typ":"access"}}"#,
+            r#"{{"sub":"1","sid":"1","iat":0,"exp":{},"typ":"access"}}"#,
             now() + 60
         ));
         assert!(verify(&format!("{header}.{body}."), SECRET).is_none());
