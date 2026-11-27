@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 /* Fill buf with cryptographically secure random bytes. Aborts on failure. */
 void crypto_random(unsigned char *buf, size_t len);
@@ -26,13 +27,18 @@ char *base64url_encode(const unsigned char *data, size_t len);
 /* Returns malloc'd bytes and sets *out_len, or NULL on invalid input. */
 unsigned char *base64url_decode(const char *s, size_t len, size_t *out_len);
 
-/*
- * Password hashing in Django's format:
- *   pbkdf2_sha256$<iterations>$<salt>$<base64 hash>
- */
-char *password_hash(const char *password, int iterations);
+/* Argon2id cost (spec/README.md §2). */
+typedef struct {
+    uint32_t memory_kib;
+    uint32_t iterations;
+    uint32_t parallelism;
+} argon2_params_t;
+
+/* New hash: Argon2id PHC string `$argon2id$v=19$m=…,t=…,p=…$salt$hash`. Caller frees; NULL on failure. */
+char *password_hash(const char *password, const argon2_params_t *params);
+/* Verifies Argon2id PHC strings and legacy Django `pbkdf2_sha256$…` hashes. */
 bool password_verify(const char *password, const char *encoded);
-/* True if the hash uses fewer iterations than configured and should be upgraded. */
-bool password_needs_rehash(const char *encoded, int iterations);
+/* True for PBKDF2 hashes and Argon2id hashes with other parameters. */
+bool password_needs_rehash(const char *encoded, const argon2_params_t *params);
 
 #endif

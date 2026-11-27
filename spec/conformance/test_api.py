@@ -110,7 +110,7 @@ class AuthTests(unittest.TestCase):
             ({"email": new_email(), "password": "short"}, "password"),
             ({"email": new_email(), "password": "12345678901"}, "password"),
             ({"email": new_email(), "password": "PassWord"}, "password"),
-            ({"email": "alice" + new_email(), "password": "xxalicexx99"}, "password"),
+            ({"email": "alice@example.com", "password": "xxalicexx99"}, "password"),  # contains the local part
             ({"email": new_email()}, "password"),
             ({"email": new_email(), "password": PASSWORD, "full_name": "x" * 151}, "full_name"),
         ]

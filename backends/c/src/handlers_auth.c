@@ -1,5 +1,5 @@
 /*
- * Signup, login, JWT refresh/logout, email verification and password reset.
+ * Signup, login, session refresh, email verification and password reset.
  */
 #include <pthread.h>
 #include <stdio.h>
@@ -26,7 +26,7 @@ static char *dummy_hash_value;
 static pthread_once_t dummy_hash_once = PTHREAD_ONCE_INIT;
 
 static void dummy_hash_init(void) {
-    dummy_hash_value = password_hash("not-a-real-password", g_config.password_iterations);
+    dummy_hash_value = password_hash("not-a-real-password", &g_config.argon2);
 }
 
 static const char *dummy_hash(void) {
@@ -34,7 +34,7 @@ static const char *dummy_hash(void) {
     return dummy_hash_value;
 }
 
-char *email_token_create(ctx_t *ctx, int64_t user_id, const char *purpose, int ttl_seconds) {
+static char *email_token_create(ctx_t *ctx, int64_t user_id, const char *purpose, int ttl_seconds) {
     char *raw = crypto_random_token("", 32);
     char hash[65], uid[24], ttl[24];
     crypto_sha256_hex(raw, hash);
@@ -42,7 +42,7 @@ char *email_token_create(ctx_t *ctx, int64_t user_id, const char *purpose, int t
     snprintf(ttl, sizeof ttl, "%d", ttl_seconds);
     const char *params[] = {uid, purpose, hash, ttl};
     if (!db_exec(ctx->db,
-                 "INSERT INTO email_tokens(user_id, purpose, token_hash, expires_at) "
+                 "INSERT INTO email_tokens (user_id, purpose, token_hash, expires_at) "
                  "VALUES ($1, $2, $3, now() + make_interval(secs => $4::int))",
                  4, params)) {
         free(raw);
@@ -67,7 +67,7 @@ static int email_cooldown_left(ctx_t *ctx, int64_t user_id, const char *purpose)
     return left > 0 ? (int)left : 0;
 }
 
-void send_verification_email(ctx_t *ctx, const user_t *user) {
+static void send_verification_email(ctx_t *ctx, const user_t *user) {
     char *token = email_token_create(ctx, user->id, PURPOSE_VERIFY, VERIFY_TTL);
     if (!token) return;
     char *subject = xasprintf("Confirm your email for %s", g_config.site_name);
@@ -83,27 +83,14 @@ void send_verification_email(ctx_t *ctx, const user_t *user) {
 }
 
 /* Look up a user by (normalized) email. */
-static bool user_by_email(ctx_t *ctx, const char *email, user_t *out, char **password_hash) {
+static bool user_by_email(ctx_t *ctx, const char *email, user_t *out, char **password_hash_out) {
     const char *params[] = {email};
-    PGresult *r = db_query(ctx->db,
-                           "SELECT " USER_COLUMNS ", password_hash FROM users WHERE email = $1",
-                           1, params);
+    PGresult *r = db_query(ctx->db, "SELECT " USER_COLUMNS ", password_hash FROM users WHERE email = $1", 1, params);
     if (!r) return false;
     bool ok = user_from_row(r, 0, out);
-    if (ok && password_hash) *password_hash = xstrdup(db_str(r, 0, "password_hash"));
+    if (ok && password_hash_out) *password_hash_out = xstrdup(db_str(r, 0, "password_hash"));
     PQclear(r);
     return ok;
-}
-
-static bool revoke_all_sessions(ctx_t *ctx, int64_t user_id) {
-    char uid[24];
-    snprintf(uid, sizeof uid, "%lld", (long long)user_id);
-    const char *params[] = {uid};
-    return db_exec(ctx->db,
-                   "UPDATE refresh_tokens SET revoked_at = now() "
-                   "WHERE user_id = $1 AND revoked_at IS NULL",
-                   1, params) &&
-           db_exec(ctx->db, "UPDATE users SET token_version = token_version + 1 WHERE id = $1", 1, params);
 }
 
 /* POST /auth/signup {email, password, full_name?} */
@@ -115,7 +102,8 @@ void h_signup(ctx_t *ctx) {
     if (!json_string_field(ctx, body, "email", true, &email_in) ||
         !json_string_field(ctx, body, "password", true, &password) ||
         !json_string_field(ctx, body, "full_name", false, &full_name)) {
-        goto out;
+        cJSON_Delete(body);
+        return;
     }
 
     char *email = xstrdup(email_in);
@@ -128,10 +116,10 @@ void h_signup(ctx_t *ctx) {
     } else if (full_name && utf8_length(full_name) > 150) {
         respond_field_error(ctx, "full_name", "Ensure this field has at most 150 characters.");
     } else {
-        char *hash = password_hash(password, g_config.password_iterations);
+        char *hash = password_hash(password, &g_config.argon2);
         const char *params[] = {trimmed, hash, full_name ? full_name : ""};
         PGresult *r = db_query(ctx->db,
-                               "INSERT INTO users(email, password_hash, full_name) VALUES ($1, $2, $3) "
+                               "INSERT INTO users (email, password_hash, full_name) VALUES ($1, $2, $3) "
                                "RETURNING " USER_COLUMNS,
                                3, params);
         free(hash);
@@ -147,14 +135,13 @@ void h_signup(ctx_t *ctx) {
             user_from_row(r, 0, &user);
             PQclear(r);
             send_verification_email(ctx, &user);
-            cJSON *session = session_issue(ctx, &user);
+            cJSON *session = session_start(ctx, &user);
             if (session) respond_json(ctx, 201, session);
             else respond_server_error(ctx);
             user_free(&user);
         }
     }
     free(email);
-out:
     cJSON_Delete(body);
 }
 
@@ -176,7 +163,7 @@ void h_login(ctx_t *ctx) {
     user_t user = {0};
     char *stored = NULL;
     bool found = user_by_email(ctx, trimmed, &user, &stored);
-    /* Always run PBKDF2 so response time doesn't reveal whether the email exists. */
+    /* Always hash so the response time doesn't reveal whether the email exists. */
     bool ok = password_verify(password, found ? stored : dummy_hash()) && found && user.is_active;
 
     if (!ok) {
@@ -184,15 +171,15 @@ void h_login(ctx_t *ctx) {
     } else {
         char uid[24];
         snprintf(uid, sizeof uid, "%lld", (long long)user.id);
-        if (password_needs_rehash(stored, g_config.password_iterations)) {
-            char *rehash = password_hash(password, g_config.password_iterations);
+        if (password_needs_rehash(stored, &g_config.argon2)) {
+            char *rehash = password_hash(password, &g_config.argon2);
             const char *params[] = {uid, rehash};
             db_exec(ctx->db, "UPDATE users SET password_hash = $2 WHERE id = $1", 2, params);
             free(rehash);
         }
         const char *params[] = {uid};
         db_exec(ctx->db, "UPDATE users SET last_login_at = now() WHERE id = $1", 1, params);
-        cJSON *session = session_issue(ctx, &user);
+        cJSON *session = session_start(ctx, &user);
         if (session) respond_json(ctx, 200, session);
         else respond_server_error(ctx);
     }
@@ -202,14 +189,31 @@ void h_login(ctx_t *ctx) {
     cJSON_Delete(body);
 }
 
-/* POST /auth/refresh {refresh_token}: rotate the refresh token. */
+static void refresh_rejected(ctx_t *ctx) {
+    session_cookie_set(ctx, NULL); /* make the browser drop a dead cookie */
+    respond_error(ctx, 401, "Invalid or expired session.");
+}
+
+/*
+ * POST /auth/refresh (cookie only): rotate the session's refresh token.
+ * Presenting the previous token again means it was copied: the session ends.
+ */
 void h_refresh(ctx_t *ctx) {
-    static const char *const allowed[] = {"refresh_token", NULL};
+    const char *csrf = http_header(ctx->req, "x-requested-with");
+    if (!csrf || !*csrf) {
+        respond_error_code(ctx, 403, "csrf_check_failed", "Missing X-Requested-With header.");
+        return;
+    }
+    static const char *const allowed[] = {NULL};
     cJSON *body = read_json_body(ctx, allowed);
     if (!body) return;
-    char *token = refresh_token_from_request(ctx, body);
     cJSON_Delete(body);
-    if (!token) return;
+
+    char *token = session_cookie_value(ctx);
+    if (!token) {
+        refresh_rejected(ctx);
+        return;
+    }
     char hash[65];
     crypto_sha256_hex(token, hash);
     free(token);
@@ -220,93 +224,67 @@ void h_refresh(ctx_t *ctx) {
     }
     const char *params[] = {hash};
     PGresult *r = db_query(ctx->db,
-                           "SELECT id, user_id, revoked_at IS NOT NULL AS revoked, "
-                           "expires_at < now() AS expired FROM refresh_tokens "
-                           "WHERE token_hash = $1 FOR UPDATE",
+                           "SELECT s.id, s.user_id, " SESSION_ALIVE("s.") " AS alive, u.is_active "
+                           "FROM sessions s JOIN users u ON u.id = s.user_id "
+                           "WHERE s.refresh_token_hash = $1 FOR UPDATE OF s",
                            1, params);
     if (!r) {
         db_rollback(ctx->db);
         respond_server_error(ctx);
         return;
     }
+
     if (PQntuples(r) == 0) {
         PQclear(r);
-        db_rollback(ctx->db);
-        session_cookie_clear(ctx);
-        respond_error(ctx, 401, "Invalid refresh token.");
+        /* Not the current token. If it's the previous one, the token was copied. */
+        PGresult *reuse = db_query(ctx->db,
+                                   "DELETE FROM sessions WHERE previous_refresh_token_hash = $1 RETURNING id, user_id",
+                                   1, params);
+        if (reuse && PQntuples(reuse) > 0) {
+            log_info("refresh token replay for user %s: ended session %s",
+                     db_str(reuse, 0, "user_id"), db_str(reuse, 0, "id"));
+        }
+        if (reuse) PQclear(reuse);
+        db_commit(ctx->db);
+        refresh_rejected(ctx);
         return;
     }
+
+    int64_t session_id = db_int(r, 0, "id");
     int64_t user_id = db_int(r, 0, "user_id");
-    bool revoked = db_bool(r, 0, "revoked");
-    bool expired = db_bool(r, 0, "expired");
-    char rid[24];
-    snprintf(rid, sizeof rid, "%s", db_str(r, 0, "id"));
+    bool alive = db_bool(r, 0, "alive") && db_bool(r, 0, "is_active");
+    char sid[24];
+    snprintf(sid, sizeof sid, "%lld", (long long)session_id);
     PQclear(r);
 
-    if (revoked) {
-        /* A rotated token was replayed: assume theft and end every session of this user. */
-        log_info("refresh token reuse detected for user %lld, revoking all sessions", (long long)user_id);
-        revoke_all_sessions(ctx, user_id);
+    if (!alive) {
+        const char *del[] = {sid};
+        db_exec(ctx->db, "DELETE FROM sessions WHERE id = $1", 1, del);
         db_commit(ctx->db);
-        session_cookie_clear(ctx);
-        respond_error(ctx, 401, "Invalid refresh token.");
-        return;
-    }
-    user_t user = {0};
-    if (expired || !user_load(ctx->db, user_id, &user) || !user.is_active) {
-        if (user.email) user_free(&user);
-        db_rollback(ctx->db);
-        session_cookie_clear(ctx);
-        respond_error(ctx, 401, "Invalid refresh token.");
+        refresh_rejected(ctx);
         return;
     }
 
-    const char *rparams[] = {rid};
-    cJSON *session = NULL;
-    if (db_exec(ctx->db, "UPDATE refresh_tokens SET revoked_at = now() WHERE id = $1", 1, rparams)) {
-        session = session_issue(ctx, &user);
-    }
-    if (session && db_commit(ctx->db)) {
-        respond_json(ctx, 200, session);
+    char *fresh = crypto_random_token("rt_", 32);
+    char fresh_hash[65];
+    crypto_sha256_hex(fresh, fresh_hash);
+    const char *ua = http_header(ctx->req, "user-agent");
+    char ua_short[256];
+    snprintf(ua_short, sizeof ua_short, "%s", ua && utf8_valid(ua) ? ua : "");
+    const char *update[] = {sid, fresh_hash, ua_short, ctx->req->client_ip};
+    bool ok = db_exec(ctx->db,
+                      "UPDATE sessions SET previous_refresh_token_hash = refresh_token_hash, "
+                      "refresh_token_hash = $2, last_used_at = now(), user_agent = $3, ip = $4 WHERE id = $1",
+                      4, update) &&
+              db_commit(ctx->db);
+    if (ok) {
+        session_cookie_set(ctx, fresh);
+        respond_json(ctx, 200, access_token_json(user_id, session_id));
     } else {
-        cJSON_Delete(session);
         db_rollback(ctx->db);
         respond_server_error(ctx);
     }
-    user_free(&user);
-}
-
-/* POST /auth/logout {refresh_token} */
-void h_logout(ctx_t *ctx) {
-    static const char *const allowed[] = {"refresh_token", NULL};
-    cJSON *body = read_json_body(ctx, allowed);
-    if (!body) return;
-    char *token = refresh_token_from_request(ctx, body);
-    cJSON_Delete(body);
-    if (!token) return;
-    char hash[65];
-    crypto_sha256_hex(token, hash);
-    free(token);
-    const char *params[] = {hash};
-    if (db_exec(ctx->db,
-                "UPDATE refresh_tokens SET revoked_at = now() "
-                "WHERE token_hash = $1 AND revoked_at IS NULL",
-                1, params)) {
-        session_cookie_clear(ctx);
-        respond_no_content(ctx);
-    } else {
-        respond_server_error(ctx);
-    }
-}
-
-/* POST /auth/logout-all: revoke every refresh token and outstanding access token. */
-void h_logout_all(ctx_t *ctx) {
-    if (revoke_all_sessions(ctx, ctx->user.id)) {
-        session_cookie_clear(ctx);
-        respond_no_content(ctx);
-    } else {
-        respond_server_error(ctx);
-    }
+    free(fresh);
 }
 
 /*
@@ -351,8 +329,7 @@ void h_verify_email(ctx_t *ctx) {
     char ids[24];
     snprintf(ids, sizeof ids, "%lld", (long long)uid);
     const char *params[] = {ids};
-    PGresult *r = db_query(ctx->db,
-                           "UPDATE users SET email_verified = TRUE WHERE id = $1 RETURNING " USER_COLUMNS,
+    PGresult *r = db_query(ctx->db, "UPDATE users SET email_verified = TRUE WHERE id = $1 RETURNING " USER_COLUMNS,
                            1, params);
     user_t user = {0};
     if (r && user_from_row(r, 0, &user)) {
@@ -366,7 +343,7 @@ void h_verify_email(ctx_t *ctx) {
     if (r) PQclear(r);
 }
 
-/* POST /auth/resend-verification (authenticated) */
+/* POST /auth/resend-verification */
 void h_resend_verification(ctx_t *ctx) {
     if (ctx->user.email_verified) {
         respond_error_code(ctx, 400, "already_verified", "Your email is already confirmed.");
@@ -428,7 +405,10 @@ void h_password_reset(ctx_t *ctx) {
     respond_json(ctx, 202, o);
 }
 
-/* POST /auth/password-reset/confirm {token, new_password} */
+/*
+ * POST /auth/password-reset/confirm {token, new_password}
+ * Ends every session: whoever knew the old password may be signed in somewhere.
+ */
 void h_password_reset_confirm(ctx_t *ctx) {
     static const char *const allowed[] = {"token", "new_password", NULL};
     cJSON *body = read_json_body(ctx, allowed);
@@ -440,6 +420,7 @@ void h_password_reset_confirm(ctx_t *ctx) {
         return;
     }
 
+    /* One transaction: an invalid new password rolls back the token consumption. */
     if (!db_begin(ctx->db)) {
         respond_server_error(ctx);
         cJSON_Delete(body);
@@ -458,20 +439,24 @@ void h_password_reset_confirm(ctx_t *ctx) {
         } else {
             char ids[24];
             snprintf(ids, sizeof ids, "%lld", (long long)uid);
-            char *hash = password_hash(new_password, g_config.password_iterations);
+            char *hash = password_hash(new_password, &g_config.argon2);
             const char *params[] = {ids, hash};
             /* The reset link proves mailbox ownership, so the email counts as verified. */
-            bool ok = db_exec(ctx->db,
-                              "UPDATE users SET password_hash = $2, email_verified = TRUE WHERE id = $1",
+            bool ok = db_exec(ctx->db, "UPDATE users SET password_hash = $2, email_verified = TRUE WHERE id = $1",
                               2, params) &&
                       db_exec(ctx->db,
                               "UPDATE email_tokens SET used_at = now() "
                               "WHERE user_id = $1 AND purpose = 'password_reset' AND used_at IS NULL",
                               1, params) &&
-                      revoke_all_sessions(ctx, uid) && db_commit(ctx->db);
+                      db_exec(ctx->db, "DELETE FROM sessions WHERE user_id = $1", 1, params) &&
+                      db_commit(ctx->db);
             free(hash);
-            if (ok) respond_no_content(ctx);
-            else respond_server_error(ctx);
+            if (ok) {
+                session_cookie_set(ctx, NULL);
+                respond_no_content(ctx);
+            } else {
+                respond_server_error(ctx);
+            }
         }
         user_free(&user);
     }

@@ -1,21 +1,23 @@
+# Build context: the repository root (migrations are embedded from spec/).
+#   docker build -f backends/c/Dockerfile .
+
 # ---- build ----
-FROM debian:bookworm-slim AS build
+# Debian trixie: OpenSSL 3.5 (Argon2id needs >= 3.2).
+FROM debian:trixie-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential cmake libpq-dev libssl-dev libcurl4-openssl-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY CMakeLists.txt .
-COPY src src
-COPY tests tests
-COPY third_party third_party
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+COPY spec/db/migrations spec/db/migrations
+COPY backends/c backends/c
+RUN cmake -S backends/c -B build -DCMAKE_BUILD_TYPE=Release \
     && cmake --build build -j"$(nproc)" \
     && ctest --test-dir build --output-on-failure
 
 # ---- runtime ----
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libpq5 libssl3 libcurl4 ca-certificates \
+        libpq5 libssl3t64 libcurl4t64 ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --no-create-home taskly
 COPY --from=build /src/build/taskly-api /usr/local/bin/taskly-api

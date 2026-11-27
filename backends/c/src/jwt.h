@@ -5,8 +5,8 @@
 #include <stdint.h>
 
 typedef struct {
-    int64_t user_id;
-    int64_t token_version;
+    int64_t user_id;     /* "sub" */
+    int64_t session_id;  /* "sid" */
     int64_t issued_at;
     int64_t expires_at;
 } jwt_claims_t;

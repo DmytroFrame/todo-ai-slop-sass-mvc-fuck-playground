@@ -3,6 +3,8 @@
 
 #include <stdbool.h>
 
+#include "crypto.h"
+
 typedef struct {
     bool debug;
     char *host;
@@ -17,8 +19,7 @@ typedef struct {
 
     char *jwt_secret;
     int access_token_ttl;       /* seconds */
-    int refresh_token_ttl;      /* seconds */
-    int password_iterations;    /* PBKDF2-SHA256 rounds */
+    argon2_params_t argon2;     /* password hashing cost */
 
     char *app_url;              /* frontend URL used in email links */
     char *site_name;

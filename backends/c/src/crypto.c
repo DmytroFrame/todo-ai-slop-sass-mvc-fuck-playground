@@ -1,6 +1,9 @@
 #include "crypto.h"
 
+#include <openssl/core_names.h>
 #include <openssl/crypto.h>
+#include <openssl/kdf.h>
+#include <openssl/params.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
@@ -10,9 +13,6 @@
 #include <string.h>
 
 #include "util.h"
-
-#define PBKDF2_PREFIX "pbkdf2_sha256"
-#define SALT_CHARS "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
 void crypto_random(unsigned char *buf, size_t len) {
     if (RAND_bytes(buf, (int)len) != 1) {
@@ -114,48 +114,27 @@ unsigned char *base64url_decode(const char *s, size_t len, size_t *out_len) {
     return out;
 }
 
+/* ---------------------------------------------------------------- passwords */
+
 static bool pbkdf2(const char *password, const char *salt, int iterations, unsigned char out[32]) {
     return PKCS5_PBKDF2_HMAC(password, (int)strlen(password), (const unsigned char *)salt,
                              (int)strlen(salt), iterations, EVP_sha256(), 32, out) == 1;
 }
 
-char *password_hash(const char *password, int iterations) {
-    unsigned char rnd[22];
-    char salt[23];
-    crypto_random(rnd, sizeof rnd);
-    for (size_t i = 0; i < sizeof rnd; i++) salt[i] = SALT_CHARS[rnd[i] % 62];
-    salt[22] = '\0';
-
-    unsigned char dk[32];
-    if (!pbkdf2(password, salt, iterations, dk)) return NULL;
-    char *b64 = base64_encode(dk, sizeof dk);
-    char *encoded = xasprintf(PBKDF2_PREFIX "$%d$%s$%s", iterations, salt, b64);
-    free(b64);
-    return encoded;
-}
-
-/* Split "algo$iter$salt$hash" in place. */
-static bool parse_encoded(char *copy, int *iterations, char **salt, char **hash) {
-    char *algo = strtok(copy, "$");
-    char *iter = strtok(NULL, "$");
-    *salt = strtok(NULL, "$");
-    *hash = strtok(NULL, "$");
-    int64_t n;
-    if (!algo || !iter || !*salt || !*hash || strcmp(algo, PBKDF2_PREFIX) != 0) return false;
-    if (!parse_int64(iter, &n) || n < 1 || n > 100000000) return false;
-    *iterations = (int)n;
-    return true;
-}
-
-bool password_verify(const char *password, const char *encoded) {
-    if (!password || !encoded) return false;
+/* Legacy Django format: pbkdf2_sha256$<iterations>$<salt>$<base64 hash>. */
+static bool pbkdf2_verify(const char *password, const char *encoded) {
     char *copy = xstrdup(encoded);
-    int iterations;
-    char *salt, *hash;
+    char *save = NULL;
+    char *algo = strtok_r(copy, "$", &save);
+    char *iter = strtok_r(NULL, "$", &save);
+    char *salt = strtok_r(NULL, "$", &save);
+    char *hash = strtok_r(NULL, "$", &save);
+    int64_t n;
     bool ok = false;
-    if (parse_encoded(copy, &iterations, &salt, &hash)) {
+    if (algo && iter && salt && hash && !strtok_r(NULL, "$", &save) && parse_int64(iter, &n) && n >= 1 &&
+        n <= 100000000) {
         unsigned char dk[32];
-        if (pbkdf2(password, salt, iterations, dk)) {
+        if (pbkdf2(password, salt, (int)n, dk)) {
             char *b64 = base64_encode(dk, sizeof dk);
             ok = strlen(b64) == strlen(hash) && crypto_equal(b64, hash, strlen(b64));
             free(b64);
@@ -165,11 +144,117 @@ bool password_verify(const char *password, const char *encoded) {
     return ok;
 }
 
-bool password_needs_rehash(const char *encoded, int iterations) {
-    char *copy = xstrdup(encoded);
-    int current;
-    char *salt, *hash;
-    bool needs = !parse_encoded(copy, &current, &salt, &hash) || current < iterations;
+#define ARGON2_SALT_LEN 16
+#define ARGON2_HASH_LEN 32
+
+static bool argon2id_raw(const char *password, const unsigned char *salt, size_t salt_len,
+                         const argon2_params_t *p, unsigned char *out, size_t out_len) {
+    EVP_KDF *kdf = EVP_KDF_fetch(NULL, "ARGON2ID", NULL);
+    if (!kdf) {
+        log_error("OpenSSL has no ARGON2ID KDF (needs OpenSSL >= 3.2)");
+        return false;
+    }
+    EVP_KDF_CTX *ctx = EVP_KDF_CTX_new(kdf);
+    EVP_KDF_free(kdf);
+    if (!ctx) return false;
+    uint32_t iterations = p->iterations, memory = p->memory_kib, lanes = p->parallelism, threads = 1;
+    OSSL_PARAM params[] = {
+        OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_PASSWORD, (void *)password, strlen(password)),
+        OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SALT, (void *)salt, salt_len),
+        OSSL_PARAM_construct_uint32(OSSL_KDF_PARAM_ITER, &iterations),
+        OSSL_PARAM_construct_uint32(OSSL_KDF_PARAM_ARGON2_MEMCOST, &memory),
+        OSSL_PARAM_construct_uint32(OSSL_KDF_PARAM_ARGON2_LANES, &lanes),
+        OSSL_PARAM_construct_uint32(OSSL_KDF_PARAM_THREADS, &threads),
+        OSSL_PARAM_construct_end(),
+    };
+    bool ok = EVP_KDF_derive(ctx, out, out_len, params) == 1;
+    EVP_KDF_CTX_free(ctx);
+    return ok;
+}
+
+/* PHC strings use standard base64 without padding. */
+static char *b64_nopad(const unsigned char *data, size_t len) {
+    char *s = base64_encode(data, len);
+    size_t n = strlen(s);
+    while (n > 0 && s[n - 1] == '=') s[--n] = '\0';
+    return s;
+}
+
+static unsigned char *b64_nopad_decode(const char *s, size_t *out_len) {
+    /* Map to the URL-safe alphabet and reuse that decoder. */
+    char *copy = xstrdup(s);
+    for (char *c = copy; *c; c++) {
+        if (*c == '+') *c = '-';
+        else if (*c == '/') *c = '_';
+        else if (*c == '-' || *c == '_') *c = '!'; /* not in the standard alphabet: make it fail */
+    }
+    unsigned char *out = base64url_decode(copy, strlen(copy), out_len);
     free(copy);
-    return needs;
+    return out;
+}
+
+typedef struct {
+    argon2_params_t params;
+    unsigned char *salt, *hash;
+    size_t salt_len, hash_len;
+} phc_t;
+
+/* Parse `$argon2id$v=19$m=M,t=T,p=P$salt$hash`. */
+static bool phc_parse(const char *encoded, phc_t *out) {
+    memset(out, 0, sizeof *out);
+    if (strncmp(encoded, "$argon2id$v=19$", 15) != 0) return false;
+    unsigned m, t, p;
+    int consumed = 0;
+    if (sscanf(encoded + 15, "m=%u,t=%u,p=%u$%n", &m, &t, &p, &consumed) != 3 || consumed == 0) return false;
+    if (m < 8 || m > 4194304 || t < 1 || t > 100 || p < 1 || p > 64) return false;
+    const char *rest = encoded + 15 + consumed;
+    const char *dollar = strchr(rest, '$');
+    if (!dollar || strchr(dollar + 1, '$')) return false;
+    char *salt_b64 = xstrndup(rest, (size_t)(dollar - rest));
+    out->salt = b64_nopad_decode(salt_b64, &out->salt_len);
+    out->hash = b64_nopad_decode(dollar + 1, &out->hash_len);
+    free(salt_b64);
+    out->params = (argon2_params_t){m, t, p};
+    bool ok = out->salt && out->hash && out->salt_len >= 8 && out->hash_len >= 16 && out->hash_len <= 64;
+    if (!ok) {
+        free(out->salt);
+        free(out->hash);
+    }
+    return ok;
+}
+
+char *password_hash(const char *password, const argon2_params_t *params) {
+    unsigned char salt[ARGON2_SALT_LEN], hash[ARGON2_HASH_LEN];
+    crypto_random(salt, sizeof salt);
+    if (!argon2id_raw(password, salt, sizeof salt, params, hash, sizeof hash)) return NULL;
+    char *salt_b64 = b64_nopad(salt, sizeof salt);
+    char *hash_b64 = b64_nopad(hash, sizeof hash);
+    char *encoded = xasprintf("$argon2id$v=19$m=%u,t=%u,p=%u$%s$%s", params->memory_kib, params->iterations,
+                              params->parallelism, salt_b64, hash_b64);
+    free(salt_b64);
+    free(hash_b64);
+    return encoded;
+}
+
+bool password_verify(const char *password, const char *encoded) {
+    if (!password || !encoded) return false;
+    if (strncmp(encoded, "pbkdf2_sha256$", 14) == 0) return pbkdf2_verify(password, encoded);
+    phc_t phc;
+    if (!phc_parse(encoded, &phc)) return false;
+    unsigned char *derived = xmalloc(phc.hash_len);
+    bool ok = argon2id_raw(password, phc.salt, phc.salt_len, &phc.params, derived, phc.hash_len) &&
+              crypto_equal(derived, phc.hash, phc.hash_len);
+    free(derived);
+    free(phc.salt);
+    free(phc.hash);
+    return ok;
+}
+
+bool password_needs_rehash(const char *encoded, const argon2_params_t *params) {
+    phc_t phc;
+    if (!phc_parse(encoded, &phc)) return true;
+    free(phc.salt);
+    free(phc.hash);
+    return phc.params.memory_kib != params->memory_kib || phc.params.iterations != params->iterations ||
+           phc.params.parallelism != params->parallelism;
 }

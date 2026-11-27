@@ -13,16 +13,15 @@
 
 #define MAX_TITLE 200
 #define MAX_NOTES 10000
-#define DEFAULT_PAGE_SIZE 50
-#define MAX_PAGE_SIZE 100
-
-#define TS(col) "to_char(" col " AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS " col
 #define TODO_COLUMNS                                                                    \
     "id, title, notes, priority, to_char(due_date, 'YYYY-MM-DD') AS due_date, is_done, " \
-    TS("completed_at") ", " TS("created_at") ", " TS("updated_at")
+    SQL_TS("completed_at") " AS completed_at, " SQL_TS("created_at") " AS created_at, "  \
+    SQL_TS("updated_at") " AS updated_at"
 
-/* Same ordering as the Django app. */
-#define TODO_ORDER "ORDER BY is_done, priority DESC, due_date ASC NULLS LAST, created_at DESC, id DESC"
+/* The spec's ordering. Qualified: the selected text aliases must not be sorted on. */
+#define TODO_ORDER                                                                           \
+    "ORDER BY todos.is_done, todos.priority DESC, todos.due_date ASC NULLS LAST, " \
+    "todos.created_at DESC, todos.id DESC"
 
 static const char *const PRIORITY_NAMES[] = {NULL, "low", "medium", "high"};
 
@@ -123,16 +122,6 @@ static bool apply_input(ctx_t *ctx, const cJSON *body, todo_input_t *in) {
     return true;
 }
 
-static bool parse_id(ctx_t *ctx, char out[24]) {
-    int64_t id;
-    if (!parse_int64(http_path_param(ctx->req, "id"), &id) || id <= 0) {
-        respond_error(ctx, 404, "Not found.");
-        return false;
-    }
-    snprintf(out, 24, "%lld", (long long)id);
-    return true;
-}
-
 static void owner_str(const ctx_t *ctx, char out[24]) {
     snprintf(out, 24, "%lld", (long long)ctx->user.id);
 }
@@ -144,30 +133,6 @@ static const char *status_condition(const char *status) {
     if (strcmp(status, "done") == 0) return "is_done";
     if (strcmp(status, "overdue") == 0) return "NOT is_done AND due_date < CURRENT_DATE";
     return NULL;
-}
-
-/* Escape LIKE metacharacters so the search is a plain substring match. */
-static char *like_pattern(const char *q) {
-    buf_t b;
-    buf_init(&b);
-    buf_append_str(&b, "%");
-    for (const char *p = q; *p; p++) {
-        if (*p == '%' || *p == '_' || *p == '\\') buf_append_str(&b, "\\");
-        buf_append(&b, p, 1);
-    }
-    buf_append_str(&b, "%");
-    return buf_take(&b);
-}
-
-static bool query_int(ctx_t *ctx, const char *name, int def, int min, int max, int *out) {
-    const char *v = http_query(ctx->req, name);
-    int64_t n = def;
-    if (v && !parse_int64(v, &n)) {
-        respond_error(ctx, 400, "limit and offset must be integers.");
-        return false;
-    }
-    *out = (int)(n < min ? min : n > max ? max : n);
-    return true;
 }
 
 /* GET /todos?status=&q=&limit=&offset= */
@@ -184,10 +149,7 @@ void h_todos_list(ctx_t *ctx) {
         return;
     }
     int limit, offset;
-    if (!query_int(ctx, "limit", DEFAULT_PAGE_SIZE, 1, MAX_PAGE_SIZE, &limit) ||
-        !query_int(ctx, "offset", 0, 0, 1000000000, &offset)) {
-        return;
-    }
+    if (!query_paging(ctx, &limit, &offset)) return;
     const char *q = http_query(ctx->req, "q");
     if (q && !utf8_valid(q)) {
         respond_error(ctx, 400, "Invalid search query.");
@@ -281,10 +243,10 @@ static PGresult *fetch_todo(ctx_t *ctx, const char *id) {
 /* GET /todos/:id */
 void h_todos_get(ctx_t *ctx) {
     char id[24];
-    if (!parse_id(ctx, id)) return;
+    if (!path_id(ctx, "id", id)) return;
     PGresult *r = fetch_todo(ctx, id);
     if (!r) respond_server_error(ctx);
-    else if (PQntuples(r) == 0) respond_error(ctx, 404, "Not found.");
+    else if (PQntuples(r) == 0) respond_not_found(ctx);
     else respond_json(ctx, 200, todo_to_json(r, 0));
     if (r) PQclear(r);
 }
@@ -292,7 +254,7 @@ void h_todos_get(ctx_t *ctx) {
 /* PATCH /todos/:id — only the fields sent are changed. */
 void h_todos_update(ctx_t *ctx) {
     char id[24];
-    if (!parse_id(ctx, id)) return;
+    if (!path_id(ctx, "id", id)) return;
     cJSON *body = read_json_body(ctx, WRITABLE_FIELDS);
     if (!body) return;
 
@@ -303,7 +265,7 @@ void h_todos_update(ctx_t *ctx) {
         return;
     }
     if (PQntuples(cur) == 0) {
-        respond_error(ctx, 404, "Not found.");
+        respond_not_found(ctx);
         PQclear(cur);
         cJSON_Delete(body);
         return;
@@ -329,7 +291,7 @@ void h_todos_update(ctx_t *ctx) {
                                "WHERE id = $1 AND owner_id = $2 RETURNING " TODO_COLUMNS,
                                7, params);
         if (!r) respond_server_error(ctx);
-        else if (PQntuples(r) == 0) respond_error(ctx, 404, "Not found.");
+        else if (PQntuples(r) == 0) respond_not_found(ctx);
         else respond_json(ctx, 200, todo_to_json(r, 0));
         if (r) PQclear(r);
     }
@@ -340,7 +302,7 @@ void h_todos_update(ctx_t *ctx) {
 /* DELETE /todos/:id */
 void h_todos_delete(ctx_t *ctx) {
     char id[24], owner[24];
-    if (!parse_id(ctx, id)) return;
+    if (!path_id(ctx, "id", id)) return;
     owner_str(ctx, owner);
     const char *params[] = {id, owner};
     PGresult *r = db_query(ctx->db, "DELETE FROM todos WHERE id = $1 AND owner_id = $2", 2, params);
@@ -351,7 +313,7 @@ void h_todos_delete(ctx_t *ctx) {
     bool deleted = strcmp(PQcmdTuples(r), "1") == 0;
     PQclear(r);
     if (deleted) respond_no_content(ctx);
-    else respond_error(ctx, 404, "Not found.");
+    else respond_not_found(ctx);
 }
 
 /* POST /todos/clear-completed */

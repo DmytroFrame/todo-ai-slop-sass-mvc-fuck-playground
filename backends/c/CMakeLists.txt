@@ -25,6 +25,25 @@ find_package(PostgreSQL REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(CURL REQUIRED)
 find_package(Threads REQUIRED)
+if(OPENSSL_VERSION VERSION_LESS 3.2)
+  message(FATAL_ERROR "OpenSSL >= 3.2 is required for Argon2id (found ${OPENSSL_VERSION})")
+endif()
+
+# Migrations come from the shared spec (spec/db/migrations/postgres) and are
+# embedded into the binary, so a deployed executable needs no extra files.
+set(TASKLY_SPEC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../spec" CACHE PATH "Path to the Taskly spec directory")
+file(GLOB MIGRATION_FILES CONFIGURE_DEPENDS "${TASKLY_SPEC_DIR}/db/migrations/postgres/*.sql")
+if(NOT MIGRATION_FILES)
+  message(FATAL_ERROR "No migrations in ${TASKLY_SPEC_DIR}/db/migrations/postgres (set TASKLY_SPEC_DIR)")
+endif()
+string(REPLACE ";" "|" MIGRATION_FILES_ARG "${MIGRATION_FILES}")
+set(MIGRATIONS_C "${CMAKE_CURRENT_BINARY_DIR}/migrations_embedded.c")
+add_custom_command(
+  OUTPUT "${MIGRATIONS_C}"
+  COMMAND ${CMAKE_COMMAND} -DOUT=${MIGRATIONS_C} -DFILES=${MIGRATION_FILES_ARG}
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_migrations.cmake"
+  DEPENDS ${MIGRATION_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_migrations.cmake"
+  COMMENT "Embedding database migrations")
 
 add_library(cjson STATIC third_party/cjson/cJSON.c)
 target_include_directories(cjson PUBLIC third_party/cjson)
@@ -37,6 +56,7 @@ add_library(taskly_core STATIC
   src/db.c
   src/handlers_account.c
   src/handlers_auth.c
+  src/handlers_sessions.c
   src/handlers_todos.c
   src/http.c
   src/jwt.c
@@ -46,6 +66,7 @@ add_library(taskly_core STATIC
   src/server.c
   src/util.c
   src/validate.c
+  "${MIGRATIONS_C}"
 )
 target_include_directories(taskly_core PUBLIC src)
 target_compile_definitions(taskly_core PUBLIC _POSIX_C_SOURCE=200809L _DEFAULT_SOURCE _DARWIN_C_SOURCE)

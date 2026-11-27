@@ -1,5 +1,6 @@
 #include <curl/curl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "app.h"
@@ -9,27 +10,53 @@
 #include "server.h"
 #include "util.h"
 
-static void usage(const char *prog) {
+static int usage(const char *prog) {
     fprintf(stderr,
-            "usage: %s [serve|migrate]\n"
-            "  serve    apply migrations and start the HTTP server (default)\n"
-            "  migrate  apply database migrations and exit\n",
+            "usage: %s <command>\n"
+            "  serve               apply migrations and start the HTTP server (default)\n"
+            "  migrate             apply database migrations and exit\n"
+            "  make-admin <email>  grant admin rights to an existing user\n",
             prog);
+    return 2;
+}
+
+/* make-admin <email>: exit 1 if there is no such user (spec/README.md §7). */
+static int make_admin(const char *email_in) {
+    char *email = xstrdup(email_in);
+    char *trimmed = str_trim(email);
+    str_tolower(trimmed);
+    PGconn *conn = db_acquire();
+    const char *params[] = {trimmed};
+    PGresult *r = db_query(conn, "UPDATE users SET is_admin = TRUE WHERE email = $1 RETURNING id", 1, params);
+    int rc = 1;
+    if (r && PQntuples(r) == 1) {
+        printf("%s is now an admin\n", trimmed);
+        rc = 0;
+    } else if (r) {
+        fprintf(stderr, "no user with email %s\n", trimmed);
+    }
+    if (r) PQclear(r);
+    db_release(conn);
+    free(email);
+    return rc;
 }
 
 int main(int argc, char **argv) {
     const char *cmd = argc > 1 ? argv[1] : "serve";
-    if (strcmp(cmd, "serve") != 0 && strcmp(cmd, "migrate") != 0) {
-        usage(argv[0]);
-        return 2;
-    }
+    bool serve = strcmp(cmd, "serve") == 0;
+    bool migrate = strcmp(cmd, "migrate") == 0;
+    bool admin = strcmp(cmd, "make-admin") == 0;
+    if (!(serve || migrate || (admin && argc == 3))) return usage(argv[0]);
     if (!config_load()) return 1;
-    curl_global_init(CURL_GLOBAL_DEFAULT);
 
     /* One DB connection per worker, so a worker never waits for the pool. */
-    if (!db_pool_init(g_config.database_url, strcmp(cmd, "migrate") == 0 ? 1 : g_config.workers)) {
-        return 1;
+    if (!db_pool_init(g_config.database_url, serve ? g_config.workers : 1)) return 1;
+    if (admin) {
+        int rc = make_admin(argv[2]);
+        db_pool_close();
+        return rc;
     }
+
     PGconn *conn = db_acquire();
     bool migrated = db_migrate(conn);
     db_release(conn);
@@ -40,13 +67,13 @@ int main(int argc, char **argv) {
     }
 
     int rc = 0;
-    if (strcmp(cmd, "serve") == 0) {
+    if (serve) {
+        curl_global_init(CURL_GLOBAL_DEFAULT);
         if (g_config.debug) log_info("DEBUG mode is on; do not use in production");
         rc = server_run(g_config.host, g_config.port, g_config.workers, app_handle);
         mailer_wait();
+        curl_global_cleanup();
     }
-
     db_pool_close();
-    curl_global_cleanup();
     return rc;
 }

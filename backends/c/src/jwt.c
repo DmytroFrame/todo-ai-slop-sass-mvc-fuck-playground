@@ -16,10 +16,11 @@ char *jwt_sign(const jwt_claims_t *claims, const char *secret) {
     char *header = base64url_encode((const unsigned char *)JWT_HEADER, strlen(JWT_HEADER));
 
     cJSON *payload = cJSON_CreateObject();
-    char sub[32];
+    char sub[32], sid[32];
     snprintf(sub, sizeof sub, "%lld", (long long)claims->user_id);
+    snprintf(sid, sizeof sid, "%lld", (long long)claims->session_id);
     cJSON_AddStringToObject(payload, "sub", sub);
-    cJSON_AddNumberToObject(payload, "tv", (double)claims->token_version);
+    cJSON_AddStringToObject(payload, "sid", sid);
     cJSON_AddNumberToObject(payload, "iat", (double)claims->issued_at);
     cJSON_AddNumberToObject(payload, "exp", (double)claims->expires_at);
     cJSON_AddStringToObject(payload, "typ", JWT_TYPE);
@@ -93,10 +94,11 @@ bool jwt_verify(const char *token, const char *secret, int64_t now, jwt_claims_t
     bool ok = false;
     jwt_claims_t c = {0};
     const cJSON *sub = cJSON_GetObjectItemCaseSensitive(payload, "sub");
+    const cJSON *sid = cJSON_GetObjectItemCaseSensitive(payload, "sid");
     const cJSON *typ = cJSON_GetObjectItemCaseSensitive(payload, "typ");
     if (cJSON_IsString(sub) && parse_int64(sub->valuestring, &c.user_id) &&
-        cJSON_IsString(typ) && strcmp(typ->valuestring, JWT_TYPE) == 0 &&
-        get_int(payload, "tv", &c.token_version) && get_int(payload, "iat", &c.issued_at) &&
+        cJSON_IsString(sid) && parse_int64(sid->valuestring, &c.session_id) &&
+        cJSON_IsString(typ) && strcmp(typ->valuestring, JWT_TYPE) == 0 && get_int(payload, "iat", &c.issued_at) &&
         get_int(payload, "exp", &c.expires_at) && c.expires_at > now) {
         *out = c;
         ok = true;

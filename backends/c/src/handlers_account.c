@@ -61,7 +61,8 @@ void h_plans(ctx_t *ctx) {
 static void respond_me(ctx_t *ctx, const user_t *user) {
     long long todos = count_rows(ctx, "SELECT count(*) AS n FROM todos WHERE owner_id = $1");
     long long tokens = count_rows(ctx, "SELECT count(*) AS n FROM api_tokens WHERE user_id = $1");
-    if (todos < 0 || tokens < 0) {
+    long long sessions = count_rows(ctx, "SELECT count(*) AS n FROM sessions WHERE user_id = $1 AND " SESSION_ALIVE(""));
+    if (todos < 0 || tokens < 0 || sessions < 0) {
         respond_server_error(ctx);
         return;
     }
@@ -70,6 +71,7 @@ static void respond_me(ctx_t *ctx, const user_t *user) {
     cJSON *usage = cJSON_AddObjectToObject(o, "usage");
     cJSON_AddNumberToObject(usage, "todos", (double)todos);
     cJSON_AddNumberToObject(usage, "api_tokens", (double)tokens);
+    cJSON_AddNumberToObject(usage, "sessions", (double)sessions);
     respond_json(ctx, 200, o);
 }
 
@@ -112,14 +114,23 @@ void h_me_update(ctx_t *ctx) {
     cJSON_Delete(body);
 }
 
-/* POST /me/password {current_password, new_password}: returns a fresh session. */
+/*
+ * POST /me/password {current_password, new_password, sign_out_other_sessions?}
+ * The current session stays signed in; other sessions only end when asked.
+ */
 void h_me_password(ctx_t *ctx) {
-    static const char *const allowed[] = {"current_password", "new_password", NULL};
+    static const char *const allowed[] = {"current_password", "new_password", "sign_out_other_sessions", NULL};
     cJSON *body = read_json_body(ctx, allowed);
     if (!body) return;
     const char *current, *new_password;
     if (!json_string_field(ctx, body, "current_password", true, &current) ||
         !json_string_field(ctx, body, "new_password", true, &new_password)) {
+        cJSON_Delete(body);
+        return;
+    }
+    const cJSON *sign_out = cJSON_GetObjectItemCaseSensitive(body, "sign_out_other_sessions");
+    if (sign_out && !cJSON_IsBool(sign_out) && !cJSON_IsNull(sign_out)) {
+        respond_field_error(ctx, "sign_out_other_sessions", "Must be a boolean.");
         cJSON_Delete(body);
         return;
     }
@@ -130,32 +141,30 @@ void h_me_password(ctx_t *ctx) {
     } else if ((err = validate_password(new_password, ctx->user.email))) {
         respond_field_error(ctx, "new_password", err);
     } else {
-        char uid[24];
+        char uid[24], sid[24];
         user_id_str(ctx, uid);
-        char *hash = password_hash(new_password, g_config.password_iterations);
+        snprintf(sid, sizeof sid, "%lld", (long long)ctx->session_id);
+        char *hash = password_hash(new_password, &g_config.argon2);
         const char *params[] = {uid, hash};
+        const char *session_params[] = {uid, sid};
         PGresult *r = NULL;
         bool ok = db_begin(ctx->db) &&
-                  db_exec(ctx->db,
-                          "UPDATE refresh_tokens SET revoked_at = now() "
-                          "WHERE user_id = $1 AND revoked_at IS NULL",
-                          1, params) &&
-                  (r = db_query(ctx->db,
-                                "UPDATE users SET password_hash = $2, token_version = token_version + 1 "
-                                "WHERE id = $1 RETURNING " USER_COLUMNS,
-                                2, params)) != NULL;
+                  db_exec(ctx->db, "UPDATE users SET password_hash = $2 WHERE id = $1", 2, params);
+        long long signed_out = 0;
+        if (ok && cJSON_IsTrue(sign_out)) {
+            r = db_query(ctx->db, "DELETE FROM sessions WHERE user_id = $1 AND id <> $2", 2, session_params);
+            ok = r != NULL;
+            if (r) signed_out = strtoll(PQcmdTuples(r), NULL, 10);
+        }
         free(hash);
-        user_t updated = {0};
-        cJSON *session = NULL;
-        if (ok && user_from_row(r, 0, &updated)) session = session_issue(ctx, &updated);
-        if (session && db_commit(ctx->db)) {
-            respond_json(ctx, 200, session);
+        if (ok && db_commit(ctx->db)) {
+            cJSON *o = cJSON_CreateObject();
+            cJSON_AddNumberToObject(o, "signed_out_sessions", (double)signed_out);
+            respond_json(ctx, 200, o);
         } else {
-            cJSON_Delete(session);
             db_rollback(ctx->db);
             respond_server_error(ctx);
         }
-        if (updated.email) user_free(&updated);
         if (r) PQclear(r);
     }
     cJSON_Delete(body);
@@ -175,7 +184,7 @@ void h_me_delete(ctx_t *ctx) {
             user_id_str(ctx, uid);
             const char *params[] = {uid};
             if (db_exec(ctx->db, "DELETE FROM users WHERE id = $1", 1, params)) {
-                session_cookie_clear(ctx);
+                session_cookie_set(ctx, NULL);
                 respond_no_content(ctx);
             } else {
                 respond_server_error(ctx);
@@ -226,10 +235,8 @@ static cJSON *token_row_to_json(const PGresult *r, int row) {
     return o;
 }
 
-#define TOKEN_COLUMNS                                                                     \
-    "id, name, key_prefix, "                                                              \
-    "to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at, " \
-    "to_char(last_used_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS last_used_at"
+#define TOKEN_COLUMNS \
+    "id, name, key_prefix, " SQL_TS("created_at") " AS created_at, " SQL_TS("last_used_at") " AS last_used_at"
 
 /* GET /me/tokens */
 void h_tokens_list(ctx_t *ctx) {
@@ -310,14 +317,9 @@ void h_tokens_create(ctx_t *ctx) {
 
 /* DELETE /me/tokens/:id */
 void h_tokens_delete(ctx_t *ctx) {
-    int64_t id;
-    if (!parse_int64(http_path_param(ctx->req, "id"), &id) || id <= 0) {
-        respond_error(ctx, 404, "Not found.");
-        return;
-    }
-    char uid[24], ids[24];
+    char ids[24], uid[24];
+    if (!path_id(ctx, "id", ids)) return;
     user_id_str(ctx, uid);
-    snprintf(ids, sizeof ids, "%lld", (long long)id);
     const char *params[] = {ids, uid};
     PGresult *r = db_query(ctx->db, "DELETE FROM api_tokens WHERE id = $1 AND user_id = $2", 2, params);
     if (!r) {
@@ -327,5 +329,5 @@ void h_tokens_delete(ctx_t *ctx) {
     bool deleted = strcmp(PQcmdTuples(r), "1") == 0;
     PQclear(r);
     if (deleted) respond_no_content(ctx);
-    else respond_error(ctx, 404, "Not found.");
+    else respond_not_found(ctx);
 }

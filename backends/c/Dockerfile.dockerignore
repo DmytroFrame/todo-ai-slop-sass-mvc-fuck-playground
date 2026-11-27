@@ -1,0 +1,4 @@
+*
+!spec/db/migrations/
+!backends/c/
+backends/c/build/

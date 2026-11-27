@@ -14,8 +14,8 @@ typedef struct {
     char *full_name;
     bool email_verified;
     char *plan;
+    bool is_admin;
     bool is_active;
-    int64_t token_version;
     char *created_at;
 } user_t;
 
@@ -27,6 +27,7 @@ typedef struct {
     PGconn *db;
     user_t user;               /* valid when auth != AUTH_NONE */
     auth_method_t auth;
+    int64_t session_id;        /* the JWT's session (AUTH_JWT only) */
 } ctx_t;
 
 /* Entry point called by the HTTP server for every request. */
@@ -38,9 +39,11 @@ void respond_error(ctx_t *ctx, int status, const char *message);
 void respond_error_code(ctx_t *ctx, int status, const char *code, const char *message);
 void respond_field_error(ctx_t *ctx, const char *field, const char *message);
 void respond_no_content(ctx_t *ctx);
+void respond_not_found(ctx_t *ctx);
 void respond_server_error(ctx_t *ctx);
+void respond_deleted(ctx_t *ctx, long long count);                  /* {"deleted": n} */
 
-/* ---- request body ---- */
+/* ---- request body & query ---- */
 /*
  * Parse the body as a JSON object whose keys are all in `allowed`
  * (NULL-terminated). On failure responds with 400/415 and returns NULL.
@@ -51,11 +54,19 @@ cJSON *read_json_body(ctx_t *ctx, const char *const *allowed);
  * present but not a valid UTF-8 string. *out is NULL when the field is absent.
  */
 bool json_string_field(ctx_t *ctx, const cJSON *obj, const char *key, bool required, const char **out);
+/* limit (default 50, clamped 1..100) and offset; false after responding 400. */
+bool query_paging(ctx_t *ctx, int *limit, int *offset);
+/* Positive integer path parameter; false after responding 404. */
+bool path_id(ctx_t *ctx, const char *name, char out[24]);
+/* Escape LIKE metacharacters and wrap in %…%. Caller frees. */
+char *like_pattern(const char *q);
+
+/* ---- timestamps: every API timestamp is rendered by Postgres like this ---- */
+#define SQL_TS(expr) "to_char((" expr ") AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"
 
 /* ---- users ---- */
 #define USER_COLUMNS \
-    "id, email, full_name, email_verified, plan, is_active, token_version, " \
-    "to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at"
+    "id, email, full_name, email_verified, plan, is_admin, is_active, " SQL_TS("created_at") " AS created_at"
 
 bool user_from_row(const PGresult *r, int row, user_t *out);
 void user_free(user_t *u);
@@ -63,23 +74,23 @@ cJSON *user_to_json(const user_t *u);
 /* Load a user by id; false if missing. */
 bool user_load(PGconn *db, int64_t id, user_t *out);
 
-/*
- * Issue a JWT access token + refresh token pair as JSON; NULL on DB error.
- * In cookie mode the refresh token goes into an httpOnly cookie instead of the body.
- */
-cJSON *session_issue(ctx_t *ctx, const user_t *user);
+/* ---- sessions (spec/README.md §1) ---- */
+#define SESSION_IDLE_SQL "interval '365 days'"
+/* SQL condition: the session row `s` is still alive. */
+#define SESSION_ALIVE(s) s "last_used_at > now() - " SESSION_IDLE_SQL
 
-/* ---- browser sessions (cookie mode) ----
- * A client opts in with the header `X-Session-Mode: cookie`. Browsers can't send
- * that header cross-site without a CORS preflight, so it doubles as CSRF protection
- * on top of SameSite=Strict. Without the header the cookie is ignored.
- */
-bool session_cookie_mode(const ctx_t *ctx);
-void session_cookie_clear(ctx_t *ctx);
 /*
- * Refresh token from the body or, in cookie mode, from the cookie.
- * Returns a malloc'd string, or NULL after responding with an error.
+ * Create a session for `user` (login/signup): stores it, sets the refresh cookie
+ * and returns {access_token, token_type, expires_in, session_id, user}; NULL on DB error.
  */
-char *refresh_token_from_request(ctx_t *ctx, const cJSON *body);
+cJSON *session_start(ctx_t *ctx, const user_t *user);
+/* {access_token, token_type, expires_in, session_id} for an existing session. */
+cJSON *access_token_json(int64_t user_id, int64_t session_id);
+/* Set the refresh cookie; a NULL value expires it. */
+void session_cookie_set(ctx_t *ctx, const char *refresh_token);
+/* The refresh cookie from the request, malloc'd, or NULL. */
+char *session_cookie_value(const ctx_t *ctx);
+/* Delete a user's sessions that have been idle for a year. */
+void sessions_purge_expired(ctx_t *ctx, int64_t user_id);
 
 #endif

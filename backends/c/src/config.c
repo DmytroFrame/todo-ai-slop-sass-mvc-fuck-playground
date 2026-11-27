@@ -67,8 +67,11 @@ bool config_load(void) {
         ok = false;
     }
     ok &= env_int("ACCESS_TOKEN_TTL", 15 * 60, 30, 24 * 3600, &c->access_token_ttl);
-    ok &= env_int("REFRESH_TOKEN_TTL", 30 * 24 * 3600, 60, 365 * 24 * 3600, &c->refresh_token_ttl);
-    ok &= env_int("PASSWORD_ITERATIONS", 600000, 1000, 10000000, &c->password_iterations);
+    int memory, iterations, parallelism;
+    ok &= env_int("ARGON2_MEMORY_KIB", 19456, 8, 4194304, &memory);
+    ok &= env_int("ARGON2_ITERATIONS", 2, 1, 100, &iterations);
+    ok &= env_int("ARGON2_PARALLELISM", 1, 1, 64, &parallelism);
+    c->argon2 = (argon2_params_t){(uint32_t)memory, (uint32_t)iterations, (uint32_t)parallelism};
 
     c->app_url = env_dup("APP_URL", "http://localhost:3000");
     size_t n = strlen(c->app_url);

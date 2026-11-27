@@ -100,8 +100,10 @@ The API renders every timestamp as `YYYY-MM-DDTHH:MM:SSZ` regardless of storage.
 
 ## Migrations
 
-Files are named `NNNN_description.sql` with the same numbers and names in
-`postgres/` and `sqlite/`. A runner (each backend's `migrate` command):
+Files are named `NNNN_description.sql` (lowercase `[a-z0-9_]`) with the same numbers
+and names in `postgres/` and `sqlite/`. `version` is the number, `name` the
+description (`0001_initial.sql` → `1`, `initial`). A runner (each backend's
+`migrate` command):
 
 1. creates the bookkeeping table if needed:
 

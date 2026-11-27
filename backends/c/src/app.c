@@ -1,5 +1,5 @@
 /*
- * Routing, authentication and shared request/response helpers.
+ * Routing, authentication, sessions and shared request/response helpers.
  */
 #include "app.h"
 
@@ -21,10 +21,11 @@
 
 enum {
     F_NONE = 0,
-    F_AUTH_JWT = 1 << 0,      /* requires a JWT access token (account management) */
+    F_AUTH_JWT = 1 << 0,      /* requires an access token (JWT) with a live session */
     F_AUTH_ANY = 1 << 1,      /* JWT or personal API token */
     F_VERIFIED = 1 << 2,      /* requires a confirmed email */
     F_RATE_LIMITED = 1 << 3,  /* auth endpoints: per-IP limit */
+    F_ADMIN = 1 << 4,         /* requires users.is_admin */
 };
 
 typedef void (*handler_fn)(ctx_t *ctx);
@@ -36,6 +37,7 @@ typedef struct {
     int flags;
 } route_t;
 
+/* First match wins: static segments are listed before ':id' captures. */
 static const route_t ROUTES[] = {
     {"GET", "/healthz", h_healthz, F_NONE},
     {"GET", API "/plans", h_plans, F_NONE},
@@ -43,12 +45,15 @@ static const route_t ROUTES[] = {
     {"POST", API "/auth/signup", h_signup, F_RATE_LIMITED},
     {"POST", API "/auth/login", h_login, F_RATE_LIMITED},
     {"POST", API "/auth/refresh", h_refresh, F_RATE_LIMITED},
-    {"POST", API "/auth/logout", h_logout, F_NONE},
-    {"POST", API "/auth/logout-all", h_logout_all, F_AUTH_JWT},
     {"POST", API "/auth/verify-email", h_verify_email, F_RATE_LIMITED},
     {"POST", API "/auth/resend-verification", h_resend_verification, F_AUTH_JWT},
     {"POST", API "/auth/password-reset", h_password_reset, F_RATE_LIMITED},
     {"POST", API "/auth/password-reset/confirm", h_password_reset_confirm, F_RATE_LIMITED},
+
+    {"GET", API "/sessions", h_sessions_list, F_AUTH_JWT},
+    {"DELETE", API "/sessions", h_sessions_delete_all, F_AUTH_JWT},
+    {"DELETE", API "/sessions/current", h_sessions_delete_current, F_AUTH_JWT},
+    {"DELETE", API "/sessions/:id", h_sessions_delete, F_AUTH_JWT},
 
     {"GET", API "/me", h_me, F_AUTH_JWT},
     {"PATCH", API "/me", h_me_update, F_AUTH_JWT},
@@ -65,6 +70,11 @@ static const route_t ROUTES[] = {
     {"GET", API "/todos/:id", h_todos_get, F_AUTH_ANY | F_VERIFIED},
     {"PATCH", API "/todos/:id", h_todos_update, F_AUTH_ANY | F_VERIFIED},
     {"DELETE", API "/todos/:id", h_todos_delete, F_AUTH_ANY | F_VERIFIED},
+
+    {"GET", API "/admin/users", h_admin_users, F_AUTH_JWT | F_ADMIN},
+    {"DELETE", API "/admin/users/:id/sessions", h_admin_delete_user_sessions, F_AUTH_JWT | F_ADMIN},
+    {"GET", API "/admin/sessions", h_admin_sessions, F_AUTH_JWT | F_ADMIN},
+    {"DELETE", API "/admin/sessions/:id", h_admin_delete_session, F_AUTH_JWT | F_ADMIN},
 };
 #define ROUTE_COUNT ((int)(sizeof ROUTES / sizeof ROUTES[0]))
 
@@ -104,11 +114,21 @@ void respond_no_content(ctx_t *ctx) {
     http_response_set_body(ctx->res, 204, NULL, NULL);
 }
 
+void respond_not_found(ctx_t *ctx) {
+    respond_error(ctx, 404, "Not found.");
+}
+
 void respond_server_error(ctx_t *ctx) {
     respond_error(ctx, 500, "Internal server error.");
 }
 
-/* --------------------------------------------------------------- request body */
+void respond_deleted(ctx_t *ctx, long long count) {
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddNumberToObject(o, "deleted", (double)count);
+    respond_json(ctx, 200, o);
+}
+
+/* --------------------------------------------------------- request body/query */
 
 cJSON *read_json_body(ctx_t *ctx, const char *const *allowed) {
     const char *body = ctx->req->body;
@@ -174,7 +194,42 @@ bool json_string_field(ctx_t *ctx, const cJSON *obj, const char *key, bool requi
     return true;
 }
 
-static void set_session_cookie(ctx_t *ctx, const char *value, int max_age);
+static bool query_int(ctx_t *ctx, const char *name, int def, int min, int max, int *out) {
+    const char *v = http_query(ctx->req, name);
+    int64_t n = def;
+    if (v && !parse_int64(v, &n)) {
+        respond_error(ctx, 400, "limit and offset must be integers.");
+        return false;
+    }
+    *out = (int)(n < min ? min : n > max ? max : n);
+    return true;
+}
+
+bool query_paging(ctx_t *ctx, int *limit, int *offset) {
+    return query_int(ctx, "limit", 50, 1, 100, limit) && query_int(ctx, "offset", 0, 0, 1000000000, offset);
+}
+
+bool path_id(ctx_t *ctx, const char *name, char out[24]) {
+    int64_t id;
+    if (!parse_int64(http_path_param(ctx->req, name), &id) || id <= 0) {
+        respond_not_found(ctx);
+        return false;
+    }
+    snprintf(out, 24, "%lld", (long long)id);
+    return true;
+}
+
+char *like_pattern(const char *q) {
+    buf_t b;
+    buf_init(&b);
+    buf_append_str(&b, "%");
+    for (const char *p = q; *p; p++) {
+        if (*p == '%' || *p == '_' || *p == '\\') buf_append_str(&b, "\\");
+        buf_append(&b, p, 1);
+    }
+    buf_append_str(&b, "%");
+    return buf_take(&b);
+}
 
 /* ---------------------------------------------------------------------- users */
 
@@ -189,8 +244,8 @@ bool user_from_row(const PGresult *r, int row, user_t *out) {
     out->full_name = dup_or_empty(db_str(r, row, "full_name"));
     out->email_verified = db_bool(r, row, "email_verified");
     out->plan = dup_or_empty(db_str(r, row, "plan"));
+    out->is_admin = db_bool(r, row, "is_admin");
     out->is_active = db_bool(r, row, "is_active");
-    out->token_version = db_int(r, row, "token_version");
     out->created_at = dup_or_empty(db_str(r, row, "created_at"));
     return true;
 }
@@ -210,6 +265,7 @@ cJSON *user_to_json(const user_t *u) {
     cJSON_AddStringToObject(o, "full_name", u->full_name);
     cJSON_AddBoolToObject(o, "email_verified", u->email_verified);
     cJSON_AddStringToObject(o, "plan", u->plan);
+    cJSON_AddBoolToObject(o, "is_admin", u->is_admin);
     cJSON_AddStringToObject(o, "created_at", u->created_at);
     return o;
 }
@@ -225,72 +281,21 @@ bool user_load(PGconn *db, int64_t id, user_t *out) {
     return ok;
 }
 
-cJSON *session_issue(ctx_t *ctx, const user_t *user) {
-    char *refresh = crypto_random_token("rt_", 32);
-    char hash[65];
-    crypto_sha256_hex(refresh, hash);
-    char uid[24], ttl[24];
-    snprintf(uid, sizeof uid, "%lld", (long long)user->id);
-    snprintf(ttl, sizeof ttl, "%d", g_config.refresh_token_ttl);
-    const char *ua = http_header(ctx->req, "user-agent");
-    char ua_short[256];
-    snprintf(ua_short, sizeof ua_short, "%s", ua && utf8_valid(ua) ? ua : "");
-    const char *params[] = {uid, hash, ttl, ua_short, ctx->req->client_ip};
-    if (!db_exec(ctx->db,
-                 "INSERT INTO refresh_tokens(user_id, token_hash, expires_at, user_agent, ip) "
-                 "VALUES ($1, $2, now() + make_interval(secs => $3::int), $4, $5)",
-                 5, params)) {
-        free(refresh);
-        return NULL;
-    }
-
-    int64_t now = now_unix();
-    jwt_claims_t claims = {
-        .user_id = user->id,
-        .token_version = user->token_version,
-        .issued_at = now,
-        .expires_at = now + g_config.access_token_ttl,
-    };
-    char *access = jwt_sign(&claims, g_config.jwt_secret);
-
-    cJSON *o = cJSON_CreateObject();
-    cJSON_AddStringToObject(o, "access_token", access);
-    cJSON_AddStringToObject(o, "token_type", "Bearer");
-    cJSON_AddNumberToObject(o, "expires_in", g_config.access_token_ttl);
-    if (session_cookie_mode(ctx)) {
-        set_session_cookie(ctx, refresh, g_config.refresh_token_ttl);
-    } else {
-        cJSON_AddStringToObject(o, "refresh_token", refresh);
-    }
-    cJSON_AddItemToObject(o, "user", user_to_json(user));
-    free(access);
-    free(refresh);
-    return o;
-}
-
-/* ------------------------------------------------------ browser sessions */
+/* ------------------------------------------------------------------- sessions */
 
 #define SESSION_COOKIE "taskly_refresh"
-#define SESSION_COOKIE_PATH API "/auth"
+#define SESSION_COOKIE_PATH API "/auth/refresh"
+#define SESSION_COOKIE_MAX_AGE (365 * 24 * 3600)
 
-bool session_cookie_mode(const ctx_t *ctx) {
-    const char *mode = http_header(ctx->req, "x-session-mode");
-    return mode && str_eq_nocase(mode, "cookie");
-}
-
-static void set_session_cookie(ctx_t *ctx, const char *value, int max_age) {
+void session_cookie_set(ctx_t *ctx, const char *refresh_token) {
     char *cookie = xasprintf(SESSION_COOKIE "=%s; Path=" SESSION_COOKIE_PATH "; Max-Age=%d; HttpOnly; SameSite=Strict%s",
-                             value, max_age, g_config.cookie_secure ? "; Secure" : "");
+                             refresh_token ? refresh_token : "", refresh_token ? SESSION_COOKIE_MAX_AGE : 0,
+                             g_config.cookie_secure ? "; Secure" : "");
     http_response_add_header(ctx->res, "Set-Cookie", cookie);
     free(cookie);
 }
 
-void session_cookie_clear(ctx_t *ctx) {
-    if (session_cookie_mode(ctx)) set_session_cookie(ctx, "", 0);
-}
-
-/* Value of the session cookie from the Cookie header, malloc'd, or NULL. */
-static char *session_cookie_value(const ctx_t *ctx) {
+char *session_cookie_value(const ctx_t *ctx) {
     const char *header = http_header(ctx->req, "cookie");
     if (!header) return NULL;
     const size_t name_len = strlen(SESSION_COOKIE);
@@ -305,17 +310,58 @@ static char *session_cookie_value(const ctx_t *ctx) {
     return NULL;
 }
 
-char *refresh_token_from_request(ctx_t *ctx, const cJSON *body) {
-    const char *token;
-    if (!json_string_field(ctx, body, "refresh_token", false, &token)) return NULL;
-    if (token) return xstrdup(token);
-    if (!session_cookie_mode(ctx)) {
-        respond_field_error(ctx, "refresh_token", "This field is required.");
+void sessions_purge_expired(ctx_t *ctx, int64_t user_id) {
+    char uid[24];
+    snprintf(uid, sizeof uid, "%lld", (long long)user_id);
+    const char *params[] = {uid};
+    db_exec(ctx->db, "DELETE FROM sessions WHERE user_id = $1 AND NOT (" SESSION_ALIVE("") ")", 1, params);
+}
+
+cJSON *access_token_json(int64_t user_id, int64_t session_id) {
+    int64_t now = now_unix();
+    jwt_claims_t claims = {
+        .user_id = user_id,
+        .session_id = session_id,
+        .issued_at = now,
+        .expires_at = now + g_config.access_token_ttl,
+    };
+    char *access = jwt_sign(&claims, g_config.jwt_secret);
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "access_token", access);
+    cJSON_AddStringToObject(o, "token_type", "Bearer");
+    cJSON_AddNumberToObject(o, "expires_in", g_config.access_token_ttl);
+    cJSON_AddNumberToObject(o, "session_id", (double)session_id);
+    free(access);
+    return o;
+}
+
+cJSON *session_start(ctx_t *ctx, const user_t *user) {
+    sessions_purge_expired(ctx, user->id);
+
+    char *refresh = crypto_random_token("rt_", 32);
+    char hash[65], uid[24];
+    crypto_sha256_hex(refresh, hash);
+    snprintf(uid, sizeof uid, "%lld", (long long)user->id);
+    const char *ua = http_header(ctx->req, "user-agent");
+    char ua_short[256];
+    snprintf(ua_short, sizeof ua_short, "%s", ua && utf8_valid(ua) ? ua : "");
+    const char *params[] = {uid, hash, ua_short, ctx->req->client_ip};
+    PGresult *r = db_query(ctx->db,
+                           "INSERT INTO sessions (user_id, refresh_token_hash, user_agent, ip) "
+                           "VALUES ($1, $2, $3, $4) RETURNING id",
+                           4, params);
+    if (!r) {
+        free(refresh);
         return NULL;
     }
-    char *cookie = session_cookie_value(ctx);
-    if (!cookie) respond_error(ctx, 401, "Invalid refresh token.");
-    return cookie;
+    int64_t session_id = db_int(r, 0, "id");
+    PQclear(r);
+
+    session_cookie_set(ctx, refresh);
+    free(refresh);
+    cJSON *o = access_token_json(user->id, session_id);
+    cJSON_AddItemToObject(o, "user", user_to_json(user));
+    return o;
 }
 
 /* ------------------------------------------------------------- authentication */
@@ -337,16 +383,23 @@ static bool auth_api_token(ctx_t *ctx, const char *raw) {
     return true;
 }
 
+/* A valid JWT is not enough: its session must still exist (ending a session revokes its tokens). */
 static bool auth_jwt(ctx_t *ctx, const char *raw) {
     jwt_claims_t claims;
     if (!jwt_verify(raw, g_config.jwt_secret, now_unix(), &claims)) return false;
-    if (!user_load(ctx->db, claims.user_id, &ctx->user)) return false;
-    /* Password changes and logout-all bump token_version, killing old access tokens. */
-    if (ctx->user.token_version != claims.token_version) {
-        user_free(&ctx->user);
-        return false;
-    }
+    char uid[24], sid[24];
+    snprintf(uid, sizeof uid, "%lld", (long long)claims.user_id);
+    snprintf(sid, sizeof sid, "%lld", (long long)claims.session_id);
+    const char *params[] = {sid, uid};
+    PGresult *r = db_query(ctx->db,
+                           "SELECT 1 FROM sessions WHERE id = $1 AND user_id = $2 AND " SESSION_ALIVE(""),
+                           2, params);
+    if (!r) return false;
+    bool alive = PQntuples(r) == 1;
+    PQclear(r);
+    if (!alive || !user_load(ctx->db, claims.user_id, &ctx->user)) return false;
     ctx->auth = AUTH_JWT;
+    ctx->session_id = claims.session_id;
     return true;
 }
 
@@ -371,6 +424,10 @@ static bool authenticate(ctx_t *ctx, int flags) {
     if (!ok) {
         http_response_add_header(ctx->res, "WWW-Authenticate", "Bearer");
         respond_error(ctx, 401, "Invalid or missing access token.");
+        return false;
+    }
+    if ((flags & F_ADMIN) && !ctx->user.is_admin) {
+        respond_error_code(ctx, 403, "admin_required", "Administrator access required.");
         return false;
     }
     if ((flags & F_VERIFIED) && !ctx->user.email_verified) {
@@ -405,7 +462,7 @@ static bool match_route(const char *pattern, const char *path, http_request_t *r
         p += plen;
         s += slen;
     }
-    /* Allow one optional trailing slash, like Django's APPEND_SLASH in reverse. */
+    /* A trailing slash is ignored. */
     if (*s == '/' && s[1] == '\0') s++;
     if (*p || *s) goto no_match;
 
@@ -454,8 +511,10 @@ void app_handle(http_request_t *req, http_response_t *res) {
             match_route(route->pattern, req->path, req, true);
             break;
         }
-        if (allow[0]) strncat(allow, ", ", sizeof allow - strlen(allow) - 1);
-        strncat(allow, ROUTES[i].method, sizeof allow - strlen(allow) - 1);
+        if (!strstr(allow, ROUTES[i].method)) {
+            if (allow[0]) strncat(allow, ", ", sizeof allow - strlen(allow) - 1);
+            strncat(allow, ROUTES[i].method, sizeof allow - strlen(allow) - 1);
+        }
     }
 
     if (!route) {
@@ -465,7 +524,7 @@ void app_handle(http_request_t *req, http_response_t *res) {
             http_response_add_header(res, "Allow", allow);
             respond_error(&ctx, 405, "Method not allowed.");
         } else {
-            respond_error(&ctx, 404, "Not found.");
+            respond_not_found(&ctx);
         }
         return;
     }

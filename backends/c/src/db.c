@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "crypto.h"
+#include "migrations.h"
 #include "util.h"
 
 static struct {
@@ -136,104 +138,62 @@ bool db_bool(const PGresult *r, int row, const char *col) {
 }
 
 /*
- * Schema migrations, applied in order inside a single transaction.
- * Never edit an applied migration; append a new one instead.
+ * Migration runner for spec/db/migrations/postgres (embedded at build time,
+ * see cmake/embed_migrations.cmake). Protocol: spec/db/schema.md, "Migrations".
  */
-static const char *const MIGRATIONS[] = {
-    /* 1: initial schema */
-    "CREATE TABLE users ("
-    "  id              BIGSERIAL PRIMARY KEY,"
-    "  email           TEXT NOT NULL UNIQUE CHECK (email = lower(email)),"
-    "  password_hash   TEXT NOT NULL,"
-    "  full_name       TEXT NOT NULL DEFAULT '',"
-    "  email_verified  BOOLEAN NOT NULL DEFAULT FALSE,"
-    "  plan            TEXT NOT NULL DEFAULT 'free',"
-    "  is_active       BOOLEAN NOT NULL DEFAULT TRUE,"
-    "  token_version   INTEGER NOT NULL DEFAULT 0,"
-    "  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),"
-    "  last_login_at   TIMESTAMPTZ"
-    ");"
-    "CREATE TABLE refresh_tokens ("
-    "  id          BIGSERIAL PRIMARY KEY,"
-    "  user_id     BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
-    "  token_hash  CHAR(64) NOT NULL UNIQUE,"
-    "  expires_at  TIMESTAMPTZ NOT NULL,"
-    "  revoked_at  TIMESTAMPTZ,"
-    "  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),"
-    "  user_agent  TEXT NOT NULL DEFAULT '',"
-    "  ip          TEXT NOT NULL DEFAULT ''"
-    ");"
-    "CREATE INDEX refresh_tokens_user_idx ON refresh_tokens(user_id);"
-    "CREATE TABLE api_tokens ("
-    "  id            BIGSERIAL PRIMARY KEY,"
-    "  user_id       BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
-    "  name          TEXT NOT NULL,"
-    "  key_hash      CHAR(64) NOT NULL UNIQUE,"
-    "  key_prefix    TEXT NOT NULL,"
-    "  created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),"
-    "  last_used_at  TIMESTAMPTZ"
-    ");"
-    "CREATE INDEX api_tokens_user_idx ON api_tokens(user_id);"
-    "CREATE TABLE email_tokens ("
-    "  id          BIGSERIAL PRIMARY KEY,"
-    "  user_id     BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
-    "  purpose     TEXT NOT NULL CHECK (purpose IN ('verify_email', 'password_reset')),"
-    "  token_hash  CHAR(64) NOT NULL UNIQUE,"
-    "  expires_at  TIMESTAMPTZ NOT NULL,"
-    "  used_at     TIMESTAMPTZ,"
-    "  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()"
-    ");"
-    "CREATE INDEX email_tokens_user_idx ON email_tokens(user_id, purpose);"
-    "CREATE TABLE todos ("
-    "  id            BIGSERIAL PRIMARY KEY,"
-    "  owner_id      BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
-    "  title         VARCHAR(200) NOT NULL CHECK (length(title) > 0),"
-    "  notes         TEXT NOT NULL DEFAULT '',"
-    "  priority      SMALLINT NOT NULL DEFAULT 2 CHECK (priority BETWEEN 1 AND 3),"
-    "  due_date      DATE,"
-    "  is_done       BOOLEAN NOT NULL DEFAULT FALSE,"
-    "  completed_at  TIMESTAMPTZ,"
-    "  created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),"
-    "  updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()"
-    ");"
-    "CREATE INDEX todos_owner_done_idx ON todos(owner_id, is_done);",
-};
-
 bool db_migrate(PGconn *conn) {
-    if (!db_exec(conn,
+    /* Serialize concurrent runners (several replicas or backends starting at once). */
+    if (!db_begin(conn) || !db_exec(conn, "SELECT pg_advisory_xact_lock(727274)", 0, NULL) ||
+        !db_exec(conn,
                  "CREATE TABLE IF NOT EXISTS schema_migrations ("
-                 "  version INTEGER PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())",
+                 "  version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL,"
+                 "  applied_at TIMESTAMPTZ NOT NULL DEFAULT now())",
                  0, NULL)) {
-        return false;
-    }
-    /* Serialize concurrent migrators (several replicas starting at once). */
-    if (!db_begin(conn) || !db_exec(conn, "SELECT pg_advisory_xact_lock(727274)", 0, NULL)) {
         db_rollback(conn);
         return false;
     }
-    PGresult *r = db_query(conn, "SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations", 0, NULL);
-    if (!r) {
-        db_rollback(conn);
-        return false;
-    }
-    int current = (int)db_int(r, 0, "v");
-    PQclear(r);
 
-    int total = (int)(sizeof MIGRATIONS / sizeof MIGRATIONS[0]);
-    for (int v = current + 1; v <= total; v++) {
-        /* PQexec (not PQexecParams) so a migration may contain several statements. */
-        PGresult *mr = PQexec(conn, MIGRATIONS[v - 1]);
-        bool ok = PQresultStatus(mr) == PGRES_COMMAND_OK;
-        if (!ok) log_error("migration %d failed: %s", v, PQresultErrorMessage(mr));
-        PQclear(mr);
-        char vs[16];
-        snprintf(vs, sizeof vs, "%d", v);
-        const char *params[] = {vs};
-        if (!ok || !db_exec(conn, "INSERT INTO schema_migrations(version) VALUES ($1)", 1, params)) {
-            db_rollback(conn);
-            return false;
+    for (int i = 0; i < MIGRATION_COUNT; i++) {
+        const migration_t *m = &MIGRATIONS[i];
+        char *sql = xstrndup((const char *)m->sql, m->len);
+        char checksum[65], version[16];
+        crypto_sha256_hex(sql, checksum);
+        snprintf(version, sizeof version, "%d", m->version);
+
+        const char *lookup[] = {version};
+        PGresult *r = db_query(conn, "SELECT checksum FROM schema_migrations WHERE version = $1", 1, lookup);
+        if (!r) goto fail_sql;
+        if (PQntuples(r) == 1) {
+            /* Already applied: the file must not have changed since. */
+            bool same = strcmp(db_str(r, 0, "checksum"), checksum) == 0;
+            PQclear(r);
+            if (!same) {
+                log_error("migration %04d_%s was edited after being applied (checksum mismatch)", m->version, m->name);
+                goto fail_sql;
+            }
+            free(sql);
+            continue;
         }
-        log_info("applied migration %d", v);
+        PQclear(r);
+
+        /* PQexec (not PQexecParams) so a migration may contain several statements. */
+        PGresult *mr = PQexec(conn, sql);
+        bool applied = PQresultStatus(mr) == PGRES_COMMAND_OK;
+        if (!applied) log_error("migration %04d_%s failed: %s", m->version, m->name, PQresultErrorMessage(mr));
+        PQclear(mr);
+        const char *record[] = {version, m->name, checksum};
+        if (!applied ||
+            !db_exec(conn, "INSERT INTO schema_migrations (version, name, checksum) VALUES ($1, $2, $3)", 3, record)) {
+            goto fail_sql;
+        }
+        free(sql);
+        log_info("applied migration %04d_%s", m->version, m->name);
+        continue;
+
+    fail_sql:
+        free(sql);
+        db_rollback(conn); /* all pending migrations apply together or not at all */
+        return false;
     }
     return db_commit(conn);
 }
