@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use sqlx::FromRow;
 
 use crate::crypto::{random_token, sha256_hex};
+use crate::db::{self, TimedExt};
 use crate::error::{ApiError, ApiResult};
 use crate::extract::{JsonBody, SessionUser};
 use crate::models::User;
@@ -17,7 +18,7 @@ use crate::{plans, user_columns, validate};
 use crate::{session, session_alive};
 
 pub async fn healthz(State(state): State<AppState>) -> Response {
-    let ok = sqlx::query("SELECT 1").execute(&state.db).await.is_ok();
+    let ok = db::query("SELECT 1").execute(&state.db).timed().await.is_ok();
     let status = if ok {
         StatusCode::OK
     } else {
@@ -35,7 +36,7 @@ pub async fn plans() -> Json<Value> {
 }
 
 async fn me_json(state: &AppState, user: &User) -> ApiResult<Value> {
-    let (todos, tokens, sessions): (i64, i64, i64) = sqlx::query_as(concat!(
+    let (todos, tokens, sessions): (i64, i64, i64) = db::query_as(concat!(
         "SELECT (SELECT count(*) FROM todos WHERE owner_id = $1), \
                 (SELECT count(*) FROM api_tokens WHERE user_id = $1), \
                 (SELECT count(*) FROM sessions WHERE user_id = $1 AND ",
@@ -44,6 +45,7 @@ async fn me_json(state: &AppState, user: &User) -> ApiResult<Value> {
     ))
     .bind(user.id)
     .fetch_one(&state.db)
+    .timed()
     .await?;
     let mut body = user.to_json();
     body["subscription"] = plans::get(&user.plan).to_json();
@@ -52,9 +54,10 @@ async fn me_json(state: &AppState, user: &User) -> ApiResult<Value> {
 }
 
 async fn check_password(state: &AppState, user_id: i64, password: &str) -> ApiResult<bool> {
-    let hash: Option<String> = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+    let hash: Option<String> = db::query_scalar("SELECT password_hash FROM users WHERE id = $1")
         .bind(user_id)
         .fetch_optional(&state.db)
+        .timed()
         .await?;
     Ok(match hash {
         Some(h) => state.verify_password(password, Some(&h)).await.valid,
@@ -79,13 +82,14 @@ pub async fn me_update(State(state): State<AppState>, SessionUser(user, _): Sess
             ));
         }
         Some(name) => {
-            sqlx::query_as(concat!(
+            db::query_as(concat!(
                 "UPDATE users SET full_name = $2 WHERE id = $1 RETURNING ",
                 user_columns!()
             ))
             .bind(user.id)
             .bind(name)
             .fetch_one(&state.db)
+            .timed()
             .await?
         }
     };
@@ -113,17 +117,19 @@ pub async fn me_password(
 
     // The current session stays signed in; other sessions end only when asked.
     let hash = state.hash_password(new_password).await;
-    let mut tx = state.db.begin().await?;
-    sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
+    let mut tx = db::begin(&state.db).await?;
+    db::query("UPDATE users SET password_hash = $2 WHERE id = $1")
         .bind(user.id)
         .bind(hash)
         .execute(&mut *tx)
+        .timed()
         .await?;
     let signed_out = if sign_out {
-        sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND id <> $2")
+        db::query("DELETE FROM sessions WHERE user_id = $1 AND id <> $2")
             .bind(user.id)
             .bind(current_session)
             .execute(&mut *tx)
+            .timed()
             .await?
             .rows_affected()
     } else {
@@ -140,9 +146,10 @@ pub async fn me_delete(State(state): State<AppState>, SessionUser(user, _): Sess
     if !check_password(&state, user.id, password).await? {
         return Err(ApiError::field("password", "Incorrect password."));
     }
-    sqlx::query("DELETE FROM users WHERE id = $1")
+    db::query("DELETE FROM users WHERE id = $1")
         .bind(user.id)
         .execute(&state.db)
+        .timed()
         .await?;
     Ok(session::with_cookie(
         StatusCode::NO_CONTENT.into_response(),
@@ -158,13 +165,14 @@ pub async fn me_plan(State(state): State<AppState>, SessionUser(user, _): Sessio
     if plans::find(code).is_none() {
         return Err(ApiError::field("plan", "Unknown plan."));
     }
-    let updated: User = sqlx::query_as(concat!(
+    let updated: User = db::query_as(concat!(
         "UPDATE users SET plan = $2 WHERE id = $1 RETURNING ",
         user_columns!()
     ))
     .bind(user.id)
     .bind(code)
     .fetch_one(&state.db)
+    .timed()
     .await?;
     Ok(Json(me_json(&state, &updated).await?).into_response())
 }
@@ -172,8 +180,7 @@ pub async fn me_plan(State(state): State<AppState>, SessionUser(user, _): Sessio
 macro_rules! token_columns {
     () => {
         "id, name, key_prefix, \
-         to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at, \
-         to_char(last_used_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS last_used_at"
+         @TS(created_at) AS created_at, @TS(last_used_at) AS last_used_at"
     };
 }
 
@@ -200,13 +207,14 @@ impl TokenRow {
 
 /// GET /me/tokens
 pub async fn tokens_list(State(state): State<AppState>, SessionUser(user, _): SessionUser) -> ApiResult {
-    let rows: Vec<TokenRow> = sqlx::query_as(concat!(
+    let rows: Vec<TokenRow> = db::query_as(concat!(
         "SELECT ",
         token_columns!(),
         " FROM api_tokens WHERE user_id = $1 ORDER BY created_at DESC, id DESC"
     ))
     .bind(user.id)
     .fetch_all(&state.db)
+    .timed()
     .await?;
     Ok(Json(json!({ "results": rows.iter().map(TokenRow::to_json).collect::<Vec<_>>() })).into_response())
 }
@@ -224,15 +232,17 @@ pub async fn tokens_create(
     }
     let plan = plans::get(&user.plan);
 
-    let mut tx = state.db.begin().await?;
+    let mut tx = db::begin(&state.db).await?;
     // Lock the user row so concurrent requests can't exceed the plan limit.
-    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+    db::query("SELECT 1 FROM users WHERE id = $1 @FOR_UPDATE")
         .bind(user.id)
         .execute(&mut *tx)
+        .timed()
         .await?;
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM api_tokens WHERE user_id = $1")
+    let count: i64 = db::query_scalar("SELECT count(*) FROM api_tokens WHERE user_id = $1")
         .bind(user.id)
         .fetch_one(&mut *tx)
+        .timed()
         .await?;
     if count >= plan.max_api_tokens {
         let message = format!(
@@ -243,7 +253,7 @@ pub async fn tokens_create(
     }
 
     let raw = random_token("tk_");
-    let row: TokenRow = sqlx::query_as(concat!(
+    let row: TokenRow = db::query_as(concat!(
         "INSERT INTO api_tokens(user_id, name, key_hash, key_prefix) VALUES ($1, $2, $3, $4) RETURNING ",
         token_columns!()
     ))
@@ -252,6 +262,7 @@ pub async fn tokens_create(
     .bind(sha256_hex(&raw))
     .bind(&raw[..10])
     .fetch_one(&mut *tx)
+    .timed()
     .await?;
     tx.commit().await?;
 
@@ -267,10 +278,11 @@ pub async fn tokens_delete(
     Path(id): Path<String>,
 ) -> ApiResult {
     let id: i64 = id.parse().ok().filter(|v| *v > 0).ok_or_else(ApiError::not_found)?;
-    let result = sqlx::query("DELETE FROM api_tokens WHERE id = $1 AND user_id = $2")
+    let result = db::query("DELETE FROM api_tokens WHERE id = $1 AND user_id = $2")
         .bind(id)
         .bind(user.id)
         .execute(&state.db)
+        .timed()
         .await?;
     if result.rows_affected() == 1 {
         Ok(StatusCode::NO_CONTENT.into_response())

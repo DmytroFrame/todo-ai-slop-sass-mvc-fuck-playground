@@ -9,6 +9,7 @@ use axum::http::{StatusCode, header};
 use serde_json::{Map, Value};
 
 use crate::crypto::sha256_hex;
+use crate::db::{self, TimedExt};
 use crate::error::{ApiError, ApiResult};
 use crate::jwt;
 use crate::models::User;
@@ -152,13 +153,14 @@ async fn user_from_jwt(state: &AppState, token: &str) -> ApiResult<Option<(User,
     let (Some(user_id), Some(session_id)) = (claims.user_id(), claims.session_id()) else {
         return Ok(None);
     };
-    let alive: Option<i32> = sqlx::query_scalar(concat!(
+    let alive: Option<i32> = db::query_scalar(concat!(
         "SELECT 1 FROM sessions WHERE id = $1 AND user_id = $2 AND ",
         session_alive!("")
     ))
     .bind(session_id)
     .bind(user_id)
     .fetch_optional(&state.db)
+    .timed()
     .await?;
     if alive.is_none() {
         return Ok(None);
@@ -168,9 +170,10 @@ async fn user_from_jwt(state: &AppState, token: &str) -> ApiResult<Option<(User,
 
 async fn user_from_api_token(state: &AppState, token: &str) -> ApiResult<Option<User>> {
     let user_id: Option<i64> =
-        sqlx::query_scalar("UPDATE api_tokens SET last_used_at = now() WHERE key_hash = $1 RETURNING user_id")
+        db::query_scalar("UPDATE api_tokens SET last_used_at = @NOW WHERE key_hash = $1 RETURNING user_id")
             .bind(sha256_hex(token))
             .fetch_optional(&state.db)
+            .timed()
             .await?;
     match user_id {
         Some(id) => Ok(User::load(&state.db, id).await?),

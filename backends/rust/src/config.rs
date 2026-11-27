@@ -34,6 +34,8 @@ pub struct Config {
     pub auth_rate_limit: u32,
     /// Secure flag on the refresh-token cookie (browsers only send it over HTTPS).
     pub cookie_secure: bool,
+    /// Add a Server-Timing header (db, hash, app).
+    pub server_timing: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +133,7 @@ impl Config {
             email_from: var_or("EMAIL_FROM", "noreply@localhost"),
             auth_rate_limit: var_num("AUTH_RATE_LIMIT", 30, 0, 100_000, &mut errors),
             cookie_secure: var_bool("COOKIE_SECURE", !debug),
+            server_timing: var_bool("SERVER_TIMING", false),
         };
 
         if errors.is_empty() { Ok(config) } else { Err(errors) }

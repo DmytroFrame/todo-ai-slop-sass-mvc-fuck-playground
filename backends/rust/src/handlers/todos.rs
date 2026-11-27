@@ -5,9 +5,10 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
-use sqlx::{AssertSqlSafe, FromRow};
+use sqlx::FromRow;
 use std::collections::HashMap;
 
+use crate::db::{self, Flag, TimedExt};
 use crate::error::{ApiError, ApiResult, FieldErrors};
 use crate::extract::{JsonBody, VerifiedUser};
 use crate::handlers::{like_pattern, paging, parse_id};
@@ -23,7 +24,7 @@ const PRIORITY_NAMES: [&str; 3] = ["low", "medium", "high"];
 macro_rules! todo_columns {
     () => {
         concat!(
-            "id, title, notes, priority, to_char(due_date, 'YYYY-MM-DD') AS due_date, is_done, ",
+            "id, title, notes, priority, @DATE_TEXT(due_date) AS due_date, is_done, ",
             sql_ts!("completed_at"),
             " AS completed_at, ",
             sql_ts!("created_at"),
@@ -44,8 +45,10 @@ struct TodoRow {
     id: i64,
     title: String,
     notes: String,
+    #[sqlx(try_from = "i64")]
     priority: i16,
     due_date: Option<String>,
+    #[sqlx(try_from = "Flag")]
     is_done: bool,
     completed_at: Option<String>,
     created_at: String,
@@ -166,21 +169,23 @@ pub async fn list(
 
     // Audited: `condition` comes from the constant whitelist in status_condition();
     // everything user-supplied is a bind parameter.
-    let filter = format!("owner_id = $1 AND ({condition}) AND (title ILIKE $2 OR notes ILIKE $2)");
-    let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT count(*) FROM todos WHERE {filter}")))
+    let filter = format!("owner_id = $1 AND ({condition}) AND (title @ILIKE($2) OR notes @ILIKE($2))");
+    let count: i64 = db::query_scalar_dynamic(format!("SELECT count(*) FROM todos WHERE {filter}"))
         .bind(user.id)
         .bind(&pattern)
         .fetch_one(&state.db)
+        .timed()
         .await?;
-    let rows: Vec<TodoRow> = sqlx::query_as(AssertSqlSafe(format!(
+    let rows: Vec<TodoRow> = db::query_as_dynamic(format!(
         "SELECT {} FROM todos WHERE {filter} {TODO_ORDER} LIMIT $3 OFFSET $4",
         todo_columns!()
-    )))
+    ))
     .bind(user.id)
     .bind(&pattern)
     .bind(limit)
     .bind(offset)
     .fetch_all(&state.db)
+    .timed()
     .await?;
 
     Ok(Json(json!({
@@ -205,16 +210,18 @@ pub async fn create(State(state): State<AppState>, VerifiedUser(user): VerifiedU
     input.apply(&body)?;
 
     let plan = plans::get(&user.plan);
-    let mut tx = state.db.begin().await?;
+    let mut tx = db::begin(&state.db).await?;
     // Lock the user row so concurrent creates can't exceed the plan limit.
-    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+    db::query("SELECT 1 FROM users WHERE id = $1 @FOR_UPDATE")
         .bind(user.id)
         .execute(&mut *tx)
+        .timed()
         .await?;
     if let Some(max) = plan.max_todos {
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM todos WHERE owner_id = $1")
+        let count: i64 = db::query_scalar("SELECT count(*) FROM todos WHERE owner_id = $1")
             .bind(user.id)
             .fetch_one(&mut *tx)
+            .timed()
             .await?;
         if count >= max {
             let message = format!(
@@ -225,9 +232,9 @@ pub async fn create(State(state): State<AppState>, VerifiedUser(user): VerifiedU
         }
     }
 
-    let row: TodoRow = sqlx::query_as(concat!(
+    let row: TodoRow = db::query_as(concat!(
         "INSERT INTO todos(owner_id, title, notes, priority, due_date, is_done, completed_at) \
-         VALUES ($1, $2, $3, $4, $5::date, $6, CASE WHEN $6 THEN now() END) RETURNING ",
+         VALUES ($1, $2, $3, $4, @DATE($5), @BOOL($6), CASE WHEN @BOOL($6) THEN @NOW END) RETURNING ",
         todo_columns!()
     ))
     .bind(user.id)
@@ -237,13 +244,14 @@ pub async fn create(State(state): State<AppState>, VerifiedUser(user): VerifiedU
     .bind(&input.due_date)
     .bind(input.is_done)
     .fetch_one(&mut *tx)
+    .timed()
     .await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(row.to_json())).into_response())
 }
 
 async fn fetch(state: &AppState, owner: i64, id: i64) -> ApiResult<TodoRow> {
-    sqlx::query_as(concat!(
+    db::query_as(concat!(
         "SELECT ",
         todo_columns!(),
         " FROM todos WHERE id = $1 AND owner_id = $2"
@@ -251,6 +259,7 @@ async fn fetch(state: &AppState, owner: i64, id: i64) -> ApiResult<TodoRow> {
     .bind(id)
     .bind(owner)
     .fetch_optional(&state.db)
+    .timed()
     .await?
     .ok_or_else(ApiError::not_found)
 }
@@ -274,10 +283,10 @@ pub async fn update(
     let mut input = TodoInput::from_row(&current);
     input.apply(&body)?;
 
-    let row: Option<TodoRow> = sqlx::query_as(concat!(
-        "UPDATE todos SET title = $3, notes = $4, priority = $5, due_date = $6::date, \
-           completed_at = CASE WHEN $7 = is_done THEN completed_at WHEN $7 THEN now() END, \
-           is_done = $7, updated_at = now() \
+    let row: Option<TodoRow> = db::query_as(concat!(
+        "UPDATE todos SET title = $3, notes = $4, priority = $5, due_date = @DATE($6), \
+           completed_at = CASE WHEN @BOOL($7) = is_done THEN completed_at WHEN @BOOL($7) THEN @NOW END, \
+           is_done = @BOOL($7), updated_at = @NOW \
          WHERE id = $1 AND owner_id = $2 RETURNING ",
         todo_columns!()
     ))
@@ -289,6 +298,7 @@ pub async fn update(
     .bind(&input.due_date)
     .bind(input.is_done)
     .fetch_optional(&state.db)
+    .timed()
     .await?;
     let row = row.ok_or_else(ApiError::not_found)?;
     Ok(Json(row.to_json()).into_response())
@@ -300,10 +310,11 @@ pub async fn delete(
     VerifiedUser(user): VerifiedUser,
     Path(id): Path<String>,
 ) -> ApiResult {
-    let result = sqlx::query("DELETE FROM todos WHERE id = $1 AND owner_id = $2")
+    let result = db::query("DELETE FROM todos WHERE id = $1 AND owner_id = $2")
         .bind(parse_id(&id)?)
         .bind(user.id)
         .execute(&state.db)
+        .timed()
         .await?;
     if result.rows_affected() == 1 {
         Ok(StatusCode::NO_CONTENT.into_response())
@@ -314,9 +325,10 @@ pub async fn delete(
 
 /// POST /todos/clear-completed
 pub async fn clear_completed(State(state): State<AppState>, VerifiedUser(user): VerifiedUser) -> Response {
-    match sqlx::query("DELETE FROM todos WHERE owner_id = $1 AND is_done")
+    match db::query("DELETE FROM todos WHERE owner_id = $1 AND is_done")
         .bind(user.id)
         .execute(&state.db)
+        .timed()
         .await
     {
         Ok(result) => Json(json!({ "deleted": result.rows_affected() })).into_response(),

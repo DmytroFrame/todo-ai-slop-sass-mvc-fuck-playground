@@ -6,6 +6,7 @@
 
 mod config;
 mod crypto;
+mod db;
 mod error;
 mod extract;
 mod handlers;
@@ -24,7 +25,10 @@ mod validate;
 use std::io::IsTerminal;
 use std::process::ExitCode;
 
-use sqlx::postgres::PgPoolOptions;
+use std::str::FromStr;
+
+use sqlx::ConnectOptions;
+use sqlx::any::{AnyConnectOptions, AnyPoolOptions};
 use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
@@ -43,12 +47,17 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_env("LOG_LEVEL").unwrap_or_else(|_| EnvFilter::new("info")))
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::{Layer, filter};
+    let fmt = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
         .with_target(false)
-        .init();
+        .with_filter(EnvFilter::try_from_env("LOG_LEVEL").unwrap_or_else(|_| EnvFilter::new("info")));
+    let timing =
+        db::QueryTimingLayer.with_filter(filter::Targets::new().with_target("sqlx::query", tracing::Level::TRACE));
+    tracing_subscriber::registry().with(fmt).with(timing).init();
 
     let config = match Config::from_env() {
         Ok(c) => c,
@@ -76,21 +85,42 @@ fn main() -> ExitCode {
 }
 
 async fn run(command: &str, arg: Option<&str>, config: Config) -> Result<(), String> {
-    let pool = PgPoolOptions::new()
+    sqlx::any::install_default_drivers();
+    let engine = db::set_engine(&config.database_url)?;
+    let url = match engine {
+        db::Engine::Sqlite if !config.database_url.contains('?') => format!("{}?mode=rwc", config.database_url),
+        _ => config.database_url.clone(),
+    };
+    let mut options = AnyConnectOptions::from_str(&url).map_err(|e| format!("DATABASE_URL: {e}"))?;
+    // Per-statement timings feed Server-Timing (db::QueryTimingLayer); otherwise stay quiet.
+    options = if config.server_timing {
+        options.log_statements(log::LevelFilter::Debug)
+    } else {
+        options.disable_statement_logging()
+    };
+    let pool = AnyPoolOptions::new()
         .max_connections(config.workers as u32)
-        .after_connect(|conn, _| {
+        .after_connect(move |conn, _| {
             Box::pin(async move {
-                // All timestamps are exchanged in UTC; CURRENT_DATE is the UTC date.
-                sqlx::query("SET TIME ZONE 'UTC'").execute(conn).await.map(|_| ())
+                let setup = match engine {
+                    // All timestamps are exchanged in UTC; CURRENT_DATE is the UTC date.
+                    db::Engine::Postgres => "SET TIME ZONE 'UTC'",
+                    // WAL: readers never block the writer; busy_timeout: writers queue instead of failing.
+                    db::Engine::Sqlite => {
+                        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; \
+                         PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 10000;"
+                    }
+                };
+                sqlx::raw_sql(setup).execute(conn).await.map(|_| ())
             })
         })
-        .connect(&config.database_url)
+        .connect_with(options)
         .await
         .map_err(|e| format!("database connection failed: {e}"))?;
 
     if command == "make-admin" {
         let email = arg.unwrap_or_default().trim().to_lowercase();
-        let updated = sqlx::query("UPDATE users SET is_admin = TRUE WHERE email = $1")
+        let updated = db::query("UPDATE users SET is_admin = TRUE WHERE email = $1")
             .bind(&email)
             .execute(&pool)
             .await

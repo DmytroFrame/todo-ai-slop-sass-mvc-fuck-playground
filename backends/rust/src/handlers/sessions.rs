@@ -9,6 +9,7 @@ use axum::response::IntoResponse;
 use serde_json::{Value, json};
 use sqlx::FromRow;
 
+use crate::db::{self, TimedExt};
 use crate::error::{ApiError, ApiResult};
 use crate::extract::{AdminUser, SessionUser};
 use crate::handlers::{like_pattern, paging, parse_id};
@@ -23,7 +24,7 @@ macro_rules! session_columns {
             " AS created_at, ",
             sql_ts!("s.last_used_at"),
             " AS last_used_at, ",
-            sql_ts!("s.last_used_at + interval '365 days'"),
+            sql_ts!("@PLUS(s.last_used_at, '365 days')"),
             " AS expires_at, s.user_agent, s.ip"
         )
     };
@@ -60,13 +61,14 @@ fn deleted(count: u64) -> axum::response::Response {
 pub async fn list(State(state): State<AppState>, SessionUser(user, current): SessionUser) -> ApiResult {
     let mut conn = state.db.acquire().await?;
     session::purge_expired(&mut conn, user.id).await?;
-    let rows: Vec<SessionRow> = sqlx::query_as(concat!(
+    let rows: Vec<SessionRow> = db::query_as(concat!(
         "SELECT ",
         session_columns!(),
         " FROM sessions s WHERE s.user_id = $1 ORDER BY s.last_used_at DESC, s.id DESC"
     ))
     .bind(user.id)
     .fetch_all(&mut *conn)
+    .timed()
     .await?;
     let results: Vec<Value> = rows
         .iter()
@@ -96,15 +98,17 @@ pub async fn delete_all(
         }
     };
     let result = if keep_current {
-        sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND id <> $2")
+        db::query("DELETE FROM sessions WHERE user_id = $1 AND id <> $2")
             .bind(user.id)
             .bind(current)
             .execute(&state.db)
+            .timed()
             .await?
     } else {
-        sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+        db::query("DELETE FROM sessions WHERE user_id = $1")
             .bind(user.id)
             .execute(&state.db)
+            .timed()
             .await?
     };
     let res = deleted(result.rows_affected());
@@ -117,9 +121,10 @@ pub async fn delete_all(
 
 /// DELETE /sessions/current (log out)
 pub async fn delete_current(State(state): State<AppState>, SessionUser(_, current): SessionUser) -> ApiResult {
-    sqlx::query("DELETE FROM sessions WHERE id = $1")
+    db::query("DELETE FROM sessions WHERE id = $1")
         .bind(current)
         .execute(&state.db)
+        .timed()
         .await?;
     Ok(session::with_cookie(
         StatusCode::NO_CONTENT.into_response(),
@@ -135,10 +140,11 @@ pub async fn delete_one(
     Path(id): Path<String>,
 ) -> ApiResult {
     let id = parse_id(&id)?;
-    let result = sqlx::query("DELETE FROM sessions WHERE id = $1 AND user_id = $2")
+    let result = db::query("DELETE FROM sessions WHERE id = $1 AND user_id = $2")
         .bind(id)
         .bind(user.id)
         .execute(&state.db)
+        .timed()
         .await?;
     if result.rows_affected() == 0 {
         return Err(ApiError::not_found());
@@ -173,24 +179,26 @@ pub async fn admin_users(
 ) -> ApiResult {
     let (limit, offset) = paging(&params)?;
     let pattern = like_pattern(params.get("q").map(String::as_str).unwrap_or(""));
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE email ILIKE $1 OR full_name ILIKE $1")
+    let count: i64 = db::query_scalar("SELECT count(*) FROM users WHERE email @ILIKE($1) OR full_name @ILIKE($1)")
         .bind(&pattern)
         .fetch_one(&state.db)
+        .timed()
         .await?;
-    let rows: Vec<AdminUserRow> = sqlx::query_as(concat!(
+    let rows: Vec<AdminUserRow> = db::query_as(concat!(
         "SELECT ",
         user_columns!(),
         ", ",
         sql_ts!("last_login_at"),
         " AS last_login_at, (SELECT count(*) FROM sessions s WHERE s.user_id = users.id AND ",
         session_alive!("s."),
-        ") AS session_count FROM users WHERE email ILIKE $1 OR full_name ILIKE $1 \
+        ") AS session_count FROM users WHERE email @ILIKE($1) OR full_name @ILIKE($1) \
          ORDER BY users.created_at DESC, users.id DESC LIMIT $2 OFFSET $3"
     ))
     .bind(&pattern)
     .bind(limit)
     .bind(offset)
     .fetch_all(&state.db)
+    .timed()
     .await?;
     let results = rows
         .iter()
@@ -212,16 +220,18 @@ pub async fn admin_delete_user_sessions(
     Path(id): Path<String>,
 ) -> ApiResult {
     let id = parse_id(&id)?;
-    let exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM users WHERE id = $1")
+    let exists: Option<i32> = db::query_scalar("SELECT 1 FROM users WHERE id = $1")
         .bind(id)
         .fetch_optional(&state.db)
+        .timed()
         .await?;
     if exists.is_none() {
         return Err(ApiError::not_found());
     }
-    let result = sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+    let result = db::query("DELETE FROM sessions WHERE user_id = $1")
         .bind(id)
         .execute(&state.db)
+        .timed()
         .await?;
     Ok(deleted(result.rows_affected()))
 }
@@ -252,16 +262,17 @@ pub async fn admin_sessions(
     macro_rules! filter {
         () => {
             concat!(
-                "WHERE ($1::bigint = 0 OR s.user_id = $1::bigint) AND ",
+                "WHERE (@INT($1) = 0 OR s.user_id = @INT($1)) AND ",
                 session_alive!("s.")
             )
         };
     }
-    let count: i64 = sqlx::query_scalar(concat!("SELECT count(*) FROM sessions s ", filter!()))
+    let count: i64 = db::query_scalar(concat!("SELECT count(*) FROM sessions s ", filter!()))
         .bind(user_id)
         .fetch_one(&state.db)
+        .timed()
         .await?;
-    let rows: Vec<AdminSessionRow> = sqlx::query_as(concat!(
+    let rows: Vec<AdminSessionRow> = db::query_as(concat!(
         "SELECT ",
         session_columns!(),
         ", u.id AS user_id, u.email FROM sessions s JOIN users u ON u.id = s.user_id ",
@@ -272,6 +283,7 @@ pub async fn admin_sessions(
     .bind(limit)
     .bind(offset)
     .fetch_all(&state.db)
+    .timed()
     .await?;
     let results = rows
         .iter()
@@ -290,9 +302,10 @@ pub async fn admin_delete_session(
     _admin: AdminUser,
     Path(id): Path<String>,
 ) -> ApiResult {
-    let result = sqlx::query("DELETE FROM sessions WHERE id = $1")
+    let result = db::query("DELETE FROM sessions WHERE id = $1")
         .bind(parse_id(&id)?)
         .execute(&state.db)
+        .timed()
         .await?;
     if result.rows_affected() == 0 {
         return Err(ApiError::not_found());

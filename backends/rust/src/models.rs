@@ -1,17 +1,14 @@
 //! Users.
 
+use crate::db::{self, Flag, TimedExt};
 use serde_json::{Value, json};
-use sqlx::{FromRow, PgExecutor};
+use sqlx::FromRow;
 
 /// Render a timestamp column the way the spec requires (`YYYY-MM-DDTHH:MM:SSZ`).
 #[macro_export]
 macro_rules! sql_ts {
     ($expr:literal) => {
-        concat!(
-            "to_char((",
-            $expr,
-            ") AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"
-        )
+        concat!("@TS(", $expr, ")")
     };
 }
 
@@ -32,18 +29,22 @@ pub struct User {
     pub id: i64,
     pub email: String,
     pub full_name: String,
+    #[sqlx(try_from = "Flag")]
     pub email_verified: bool,
     pub plan: String,
+    #[sqlx(try_from = "Flag")]
     pub is_admin: bool,
+    #[sqlx(try_from = "Flag")]
     pub is_active: bool,
     pub created_at: String,
 }
 
 impl User {
-    pub async fn load<'e>(db: impl PgExecutor<'e>, id: i64) -> sqlx::Result<Option<User>> {
-        sqlx::query_as(concat!("SELECT ", user_columns!(), " FROM users WHERE id = $1"))
+    pub async fn load<'e>(db: impl sqlx::Executor<'e, Database = sqlx::Any>, id: i64) -> sqlx::Result<Option<User>> {
+        db::query_as(concat!("SELECT ", user_columns!(), " FROM users WHERE id = $1"))
             .bind(id)
             .fetch_optional(db)
+            .timed()
             .await
     }
 

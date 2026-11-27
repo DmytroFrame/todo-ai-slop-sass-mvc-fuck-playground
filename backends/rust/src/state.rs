@@ -1,7 +1,5 @@
 use std::sync::Arc;
 
-use sqlx::PgPool;
-
 use crate::config::Config;
 use crate::crypto::Argon2Settings;
 use crate::mailer::Mailer;
@@ -11,14 +9,14 @@ use crate::ratelimit::RateLimiter;
 pub struct AppState(Arc<Inner>);
 
 pub struct Inner {
-    pub db: PgPool,
+    pub db: crate::db::Db,
     pub config: Config,
     pub mailer: Mailer,
     pub limiter: RateLimiter,
 }
 
 impl AppState {
-    pub fn new(db: PgPool, config: Config, mailer: Mailer) -> Self {
+    pub fn new(db: crate::db::Db, config: Config, mailer: Mailer) -> Self {
         AppState(Arc::new(Inner {
             db,
             config,
@@ -38,23 +36,30 @@ impl AppState {
     /// Hash on the blocking pool so Argon2 never stalls the async workers.
     pub async fn hash_password(&self, password: &str) -> String {
         let (password, settings) = (password.to_owned(), self.argon2());
-        tokio::task::spawn_blocking(move || crate::crypto::hash_password(&password, settings))
+        // Timed around the await: includes queueing for a blocking thread.
+        let started = std::time::Instant::now();
+        let hash = tokio::task::spawn_blocking(move || crate::crypto::hash_password(&password, settings))
             .await
-            .expect("hashing task panicked")
+            .expect("hashing task panicked");
+        crate::db::add_hash_time(started.elapsed().as_secs_f64());
+        hash
     }
 
     /// Verify against `encoded`, or against a dummy hash when `None` (timing-safe login).
     pub async fn verify_password(&self, password: &str, encoded: Option<&str>) -> crate::crypto::Verification {
         let settings = self.argon2();
         let (password, encoded) = (password.to_owned(), encoded.map(str::to_owned));
-        tokio::task::spawn_blocking(move || {
+        let started = std::time::Instant::now();
+        let result = tokio::task::spawn_blocking(move || {
             let hash = encoded
                 .as_deref()
                 .unwrap_or_else(|| crate::crypto::dummy_hash(settings));
             crate::crypto::verify_password(&password, hash, settings)
         })
         .await
-        .expect("verification task panicked")
+        .expect("verification task panicked");
+        crate::db::add_hash_time(started.elapsed().as_secs_f64());
+        result
     }
 }
 

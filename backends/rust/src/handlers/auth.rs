@@ -5,9 +5,9 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use serde_json::json;
-use sqlx::PgConnection;
 
 use crate::crypto::{random_token, sha256_hex};
+use crate::db::{self, Flag, TimedExt};
 use crate::error::{ApiError, ApiResult, is_unique_violation};
 use crate::extract::{Client, JsonBody, SessionUser};
 use crate::models::User;
@@ -16,40 +16,40 @@ use crate::{session, session_alive, user_columns, validate};
 
 const PURPOSE_VERIFY: &str = "verify_email";
 const PURPOSE_RESET: &str = "password_reset";
-const VERIFY_TTL: f64 = 3.0 * 24.0 * 3600.0;
-const RESET_TTL: f64 = 3600.0;
-const EMAIL_COOLDOWN: f64 = 60.0;
+const VERIFY_TTL: i64 = 3 * 24 * 3600;
+const RESET_TTL: i64 = 3600;
 
-async fn create_email_token(conn: &mut PgConnection, user_id: i64, purpose: &str, ttl: f64) -> sqlx::Result<String> {
+async fn create_email_token(conn: &mut db::Conn, user_id: i64, purpose: &str, ttl: i64) -> sqlx::Result<String> {
     let raw = random_token("");
-    sqlx::query(
+    db::query(
         "INSERT INTO email_tokens(user_id, purpose, token_hash, expires_at) \
-         VALUES ($1, $2, $3, now() + make_interval(secs => $4))",
+         VALUES ($1, $2, $3, @IN_SECS($4))",
     )
     .bind(user_id)
     .bind(purpose)
     .bind(sha256_hex(&raw))
     .bind(ttl)
     .execute(conn)
+    .timed()
     .await?;
     Ok(raw)
 }
 
 /// Seconds until another email of this purpose may be sent (0 = now).
-async fn email_cooldown_left(conn: &mut PgConnection, user_id: i64, purpose: &str) -> sqlx::Result<i64> {
-    let left: Option<i32> = sqlx::query_scalar(
-        "SELECT CEIL(EXTRACT(EPOCH FROM (MAX(created_at) + make_interval(secs => $3) - now())))::int \
+async fn email_cooldown_left(conn: &mut db::Conn, user_id: i64, purpose: &str) -> sqlx::Result<i64> {
+    let left: Option<i32> = db::query_scalar(
+        "SELECT @SECS_UNTIL(@PLUS(MAX(created_at), '60 seconds')) \
          FROM email_tokens WHERE user_id = $1 AND purpose = $2",
     )
     .bind(user_id)
     .bind(purpose)
-    .bind(EMAIL_COOLDOWN)
     .fetch_one(conn)
+    .timed()
     .await?;
     Ok(left.unwrap_or(0).max(0).into())
 }
 
-async fn send_verification_email(state: &AppState, conn: &mut PgConnection, user: &User) -> sqlx::Result<()> {
+async fn send_verification_email(state: &AppState, conn: &mut db::Conn, user: &User) -> sqlx::Result<()> {
     let token = create_email_token(conn, user.id, PURPOSE_VERIFY, VERIFY_TTL).await?;
     let site = state.mailer.site_name();
     let body = format!(
@@ -82,7 +82,7 @@ pub async fn signup(State(state): State<AppState>, client: Client, body: JsonBod
 
     let hash = state.hash_password(password).await;
     let mut conn = state.db.acquire().await?;
-    let user: User = match sqlx::query_as(concat!(
+    let user: User = match db::query_as(concat!(
         "INSERT INTO users(email, password_hash, full_name) VALUES ($1, $2, $3) RETURNING ",
         user_columns!()
     ))
@@ -90,6 +90,7 @@ pub async fn signup(State(state): State<AppState>, client: Client, body: JsonBod
     .bind(&hash)
     .bind(full_name)
     .fetch_one(&mut *conn)
+    .timed()
     .await
     {
         Ok(user) => user,
@@ -112,9 +113,10 @@ pub async fn login(State(state): State<AppState>, client: Client, body: JsonBody
     let email = body.required_str("email")?.trim().to_lowercase();
     let password = body.required_str("password")?;
 
-    let row: Option<(i64, String)> = sqlx::query_as("SELECT id, password_hash FROM users WHERE email = $1")
+    let row: Option<(i64, String)> = db::query_as("SELECT id, password_hash FROM users WHERE email = $1")
         .bind(&email)
         .fetch_optional(&state.db)
+        .timed()
         .await?;
     // Always run the hash so response time doesn't reveal whether the email exists.
     let check = state
@@ -130,15 +132,17 @@ pub async fn login(State(state): State<AppState>, client: Client, body: JsonBody
 
     if check.needs_rehash {
         let hash = state.hash_password(password).await;
-        sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
+        db::query("UPDATE users SET password_hash = $2 WHERE id = $1")
             .bind(user.id)
             .bind(hash)
             .execute(&state.db)
+            .timed()
             .await?;
     }
-    sqlx::query("UPDATE users SET last_login_at = now() WHERE id = $1")
+    db::query("UPDATE users SET last_login_at = @NOW WHERE id = $1")
         .bind(user.id)
         .execute(&state.db)
+        .timed()
         .await?;
     let mut conn = state.db.acquire().await?;
     let (body, refresh) = session::start(&mut conn, &user, &client, &state.config).await?;
@@ -176,23 +180,25 @@ pub async fn refresh(State(state): State<AppState>, client: Client, headers: Hea
     };
     let hash = sha256_hex(&token);
 
-    let mut tx = state.db.begin().await?;
-    let row: Option<(i64, i64, bool)> = sqlx::query_as(concat!(
+    let mut tx = db::begin(&state.db).await?;
+    let row: Option<(i64, i64, Flag)> = db::query_as(concat!(
         "SELECT s.id, s.user_id, (",
         session_alive!("s."),
         ") AND u.is_active FROM sessions s JOIN users u ON u.id = s.user_id \
-         WHERE s.refresh_token_hash = $1 FOR UPDATE OF s"
+         WHERE s.refresh_token_hash = $1 @FOR_UPDATE_OF(s)"
     ))
     .bind(&hash)
     .fetch_optional(&mut *tx)
+    .timed()
     .await?;
 
-    let Some((session_id, user_id, alive)) = row else {
+    let Some((session_id, user_id, Flag(alive))) = row else {
         // Not the current token. If it is the previous one, the token was copied.
         let replayed: Option<(i64, i64)> =
-            sqlx::query_as("DELETE FROM sessions WHERE previous_refresh_token_hash = $1 RETURNING id, user_id")
+            db::query_as("DELETE FROM sessions WHERE previous_refresh_token_hash = $1 RETURNING id, user_id")
                 .bind(&hash)
                 .fetch_optional(&mut *tx)
+                .timed()
                 .await?;
         tx.commit().await?;
         if let Some((sid, uid)) = replayed {
@@ -201,24 +207,26 @@ pub async fn refresh(State(state): State<AppState>, client: Client, headers: Hea
         return Err(refresh_rejected(&state));
     };
     if !alive {
-        sqlx::query("DELETE FROM sessions WHERE id = $1")
+        db::query("DELETE FROM sessions WHERE id = $1")
             .bind(session_id)
             .execute(&mut *tx)
+            .timed()
             .await?;
         tx.commit().await?;
         return Err(refresh_rejected(&state));
     }
 
     let fresh = random_token("rt_");
-    sqlx::query(
+    db::query(
         "UPDATE sessions SET previous_refresh_token_hash = refresh_token_hash, refresh_token_hash = $2, \
-         last_used_at = now(), user_agent = $3, ip = $4 WHERE id = $1",
+         last_used_at = @NOW, user_agent = $3, ip = $4 WHERE id = $1",
     )
     .bind(session_id)
     .bind(sha256_hex(&fresh))
     .bind(session::user_agent(&client))
     .bind(&client.ip)
     .execute(&mut *tx)
+    .timed()
     .await?;
     tx.commit().await?;
     let body = session::access_json(user_id, session_id, &state.config);
@@ -230,15 +238,16 @@ pub async fn refresh(State(state): State<AppState>, client: Client, headers: Hea
 }
 
 /// Mark a one-time email token used; returns its user id if it was valid.
-async fn consume_email_token(conn: &mut PgConnection, raw: &str, purpose: &str) -> sqlx::Result<Option<i64>> {
-    sqlx::query_scalar(
-        "UPDATE email_tokens SET used_at = now() \
-         WHERE token_hash = $1 AND purpose = $2 AND used_at IS NULL AND expires_at > now() \
+async fn consume_email_token(conn: &mut db::Conn, raw: &str, purpose: &str) -> sqlx::Result<Option<i64>> {
+    db::query_scalar(
+        "UPDATE email_tokens SET used_at = @NOW \
+         WHERE token_hash = $1 AND purpose = $2 AND used_at IS NULL AND expires_at > @NOW \
          RETURNING user_id",
     )
     .bind(sha256_hex(raw))
     .bind(purpose)
     .fetch_optional(conn)
+    .timed()
     .await
 }
 
@@ -258,12 +267,13 @@ pub async fn verify_email(State(state): State<AppState>, body: JsonBody) -> ApiR
     let Some(user_id) = consume_email_token(&mut conn, token, PURPOSE_VERIFY).await? else {
         return Err(invalid_link());
     };
-    let user: User = sqlx::query_as(concat!(
+    let user: User = db::query_as(concat!(
         "UPDATE users SET email_verified = TRUE WHERE id = $1 RETURNING ",
         user_columns!()
     ))
     .bind(user_id)
     .fetch_one(&mut *conn)
+    .timed()
     .await?;
     Ok(Json(json!({ "user": user.to_json() })).into_response())
 }
@@ -300,11 +310,12 @@ pub async fn password_reset(State(state): State<AppState>, body: JsonBody) -> Ap
     let email = body.required_str("email")?.trim().to_lowercase();
 
     let mut conn = state.db.acquire().await?;
-    let user: Option<(i64, String, bool)> = sqlx::query_as("SELECT id, email, is_active FROM users WHERE email = $1")
+    let user: Option<(i64, String, Flag)> = db::query_as("SELECT id, email, is_active FROM users WHERE email = $1")
         .bind(&email)
         .fetch_optional(&mut *conn)
+        .timed()
         .await?;
-    if let Some((id, address, true)) = user
+    if let Some((id, address, Flag(true))) = user
         && email_cooldown_left(&mut conn, id, PURPOSE_RESET).await? == 0
     {
         let token = create_email_token(&mut conn, id, PURPOSE_RESET, RESET_TTL).await?;
@@ -330,7 +341,7 @@ pub async fn password_reset_confirm(State(state): State<AppState>, body: JsonBod
 
     // Everything below happens in one transaction: an invalid new password rolls
     // back the token consumption, so the same link can be retried.
-    let mut tx = state.db.begin().await?;
+    let mut tx = db::begin(&state.db).await?;
     let Some(user_id) = consume_email_token(&mut tx, token, PURPOSE_RESET).await? else {
         return Err(invalid_link());
     };
@@ -341,20 +352,23 @@ pub async fn password_reset_confirm(State(state): State<AppState>, body: JsonBod
 
     let hash = state.hash_password(new_password).await;
     // The reset link proves mailbox ownership, so the email counts as verified.
-    sqlx::query("UPDATE users SET password_hash = $2, email_verified = TRUE WHERE id = $1")
+    db::query("UPDATE users SET password_hash = $2, email_verified = TRUE WHERE id = $1")
         .bind(user_id)
         .bind(hash)
         .execute(&mut *tx)
+        .timed()
         .await?;
-    sqlx::query("UPDATE email_tokens SET used_at = now() WHERE user_id = $1 AND purpose = $2 AND used_at IS NULL")
+    db::query("UPDATE email_tokens SET used_at = @NOW WHERE user_id = $1 AND purpose = $2 AND used_at IS NULL")
         .bind(user_id)
         .bind(PURPOSE_RESET)
         .execute(&mut *tx)
+        .timed()
         .await?;
     // Whoever knew the old password may be signed in somewhere: end every session.
-    sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+    db::query("DELETE FROM sessions WHERE user_id = $1")
         .bind(user_id)
         .execute(&mut *tx)
+        .timed()
         .await?;
     tx.commit().await?;
     Ok(session::with_cookie(

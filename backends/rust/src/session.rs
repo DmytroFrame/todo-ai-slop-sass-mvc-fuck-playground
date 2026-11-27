@@ -5,10 +5,10 @@
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::Response;
 use serde_json::{Value, json};
-use sqlx::PgConnection;
 
 use crate::config::Config;
 use crate::crypto::{random_token, sha256_hex};
+use crate::db::{self, TimedExt};
 use crate::extract::Client;
 use crate::jwt;
 use crate::models::{User, now_unix};
@@ -21,7 +21,7 @@ const COOKIE_MAX_AGE: i64 = 365 * 24 * 3600;
 #[macro_export]
 macro_rules! session_alive {
     ($prefix:literal) => {
-        concat!($prefix, "last_used_at > now() - interval '365 days'")
+        concat!($prefix, "last_used_at > @AGO('365 days')")
     };
 }
 
@@ -71,28 +71,29 @@ pub fn user_agent(client: &Client) -> String {
     client.user_agent.chars().take(255).collect()
 }
 
-pub async fn purge_expired(conn: &mut PgConnection, user_id: i64) -> sqlx::Result<()> {
-    sqlx::query(concat!(
+pub async fn purge_expired(conn: &mut db::Conn, user_id: i64) -> sqlx::Result<()> {
+    db::query(concat!(
         "DELETE FROM sessions WHERE user_id = $1 AND NOT (",
         session_alive!(""),
         ")"
     ))
     .bind(user_id)
     .execute(conn)
+    .timed()
     .await
     .map(|_| ())
 }
 
 /// Create a session (login/signup). Returns the response JSON and the refresh token for the cookie.
 pub async fn start(
-    conn: &mut PgConnection,
+    conn: &mut db::Conn,
     user: &User,
     client: &Client,
     config: &Config,
 ) -> sqlx::Result<(Value, String)> {
     purge_expired(conn, user.id).await?;
     let refresh = random_token("rt_");
-    let session_id: i64 = sqlx::query_scalar(
+    let session_id: i64 = db::query_scalar(
         "INSERT INTO sessions (user_id, refresh_token_hash, user_agent, ip) VALUES ($1, $2, $3, $4) RETURNING id",
     )
     .bind(user.id)
@@ -100,6 +101,7 @@ pub async fn start(
     .bind(user_agent(client))
     .bind(&client.ip)
     .fetch_one(&mut *conn)
+    .timed()
     .await?;
     let mut body = access_json(user.id, session_id, config);
     body["user"] = user.to_json();

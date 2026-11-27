@@ -118,7 +118,7 @@ impl FieldErrors {
     }
 }
 
-/// True if the error is a Postgres unique violation.
+/// True if the error is a unique violation (PostgreSQL 23505, SQLite CONSTRAINT_UNIQUE).
 pub fn is_unique_violation(err: &sqlx::Error) -> bool {
-    matches!(err, sqlx::Error::Database(db) if db.code().as_deref() == Some("23505"))
+    matches!(err, sqlx::Error::Database(db) if db.is_unique_violation())
 }

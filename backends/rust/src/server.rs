@@ -90,16 +90,23 @@ async fn handle(app: App, config: &Config, addr: SocketAddr, req: Request<Incomi
     req.extensions_mut().insert(ConnectInfo(addr));
     let ip = client_ip(req.headers(), req.extensions(), config.trust_proxy);
 
-    let mut res = match protocol_guard(&req, config) {
-        Some(res) => {
-            drain(req).await;
-            res
-        }
-        None => app
-            .oneshot(req.map(Body::new))
-            .await
-            .unwrap_or_else(|e: Infallible| match e {}),
-    };
+    let timing = crate::db::Timing::default();
+    let (mut res, timing) = crate::db::TIMING
+        .scope(timing, async {
+            let res = match protocol_guard(&req, config) {
+                Some(res) => {
+                    drain(req).await;
+                    res
+                }
+                None => app
+                    .oneshot(req.map(Body::new))
+                    .await
+                    .unwrap_or_else(|e: Infallible| match e {}),
+            };
+            let t = crate::db::TIMING.with(|t| (t.wait_secs.get(), t.awaits.get(), t.db_secs.get(), t.hash_secs.get()));
+            (res, t)
+        })
+        .await;
 
     // Bare OPTIONS on a known route (no CORS preflight) → 204, like the C server.
     if method == Method::OPTIONS && res.status() == StatusCode::METHOD_NOT_ALLOWED {
@@ -108,6 +115,24 @@ async fn handle(app: App, config: &Config, addr: SocketAddr, req: Request<Incomi
     let headers = res.headers_mut();
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if config.server_timing {
+        // db: awaiting the database (pool + execution); sql: execution alone (PostgreSQL only).
+        let (wait_secs, awaits, sql_secs, hash_secs) = timing;
+        let total = started.elapsed().as_secs_f64() * 1000.0;
+        let (db_ms, sql_ms, hash_ms) = (wait_secs * 1000.0, sql_secs * 1000.0, hash_secs * 1000.0);
+        let sql = if crate::db::engine() == crate::db::Engine::Postgres {
+            format!(", sql;dur={sql_ms:.3}")
+        } else {
+            String::new()
+        };
+        let value = format!(
+            "db;dur={db_ms:.3};desc=\"{awaits} queries\"{sql}, hash;dur={hash_ms:.3}, app;dur={:.3}, total;dur={total:.3}",
+            (total - db_ms - hash_ms).max(0.0)
+        );
+        if let Ok(v) = HeaderValue::from_str(&value) {
+            headers.insert("server-timing", v);
+        }
+    }
 
     tracing::info!(
         "{ip} {method} {path} {} {:.1}ms",
