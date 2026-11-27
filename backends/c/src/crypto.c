@@ -237,7 +237,8 @@ static struct {
 
 static void hash_slot_acquire(void) {
     pthread_mutex_lock(&hash_slots.mutex);
-    while (hash_slots.busy >= g_config.hash_concurrency) pthread_cond_wait(&hash_slots.freed, &hash_slots.mutex);
+    int limit = g_config.hash_concurrency > 0 ? g_config.hash_concurrency : 1; /* 0: config not loaded (tests) */
+    while (hash_slots.busy >= limit) pthread_cond_wait(&hash_slots.freed, &hash_slots.mutex);
     hash_slots.busy++;
     pthread_mutex_unlock(&hash_slots.mutex);
 }
