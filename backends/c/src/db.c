@@ -27,8 +27,9 @@ static PGconn *connect_one(const char *conninfo) {
         PQfinish(conn);
         return NULL;
     }
-    /* All timestamps are exchanged in UTC; CURRENT_DATE is the UTC date. */
-    PGresult *r = PQexec(conn, "SET TIME ZONE 'UTC'");
+    /* All timestamps are exchanged in UTC; CURRENT_DATE is the UTC date.
+       Server NOTICEs (e.g. "already exists, skipping") would only clutter the log. */
+    PGresult *r = PQexec(conn, "SET TIME ZONE 'UTC'; SET client_min_messages = warning");
     PQclear(r);
     return conn;
 }

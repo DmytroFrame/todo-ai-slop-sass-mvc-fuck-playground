@@ -19,7 +19,7 @@ x-backend: &backend
 
 services:
   db:
-    image: postgres:17
+    image: postgres:19
     environment:
       POSTGRES_DB: taskly
       POSTGRES_USER: taskly
@@ -27,7 +27,8 @@ services:
     ports:
       - "5432:5432"
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      # postgres 18+ images keep data in a version-specific subdirectory of this path
+      - pgdata:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U taskly -d taskly"]
       interval: 3s
