@@ -28,7 +28,7 @@ beforeEach(() => {
 });
 
 describe("authFetch", () => {
-  it("attaches the stored access token and the session-mode header", async () => {
+  it("attaches the stored access token", async () => {
     const token = fakeJwt(inOneHour());
     setAccessToken(token);
     const api = backend(() => jsonResponse(200, {}));
@@ -36,7 +36,6 @@ describe("authFetch", () => {
 
     expect(api.requests).toHaveLength(1);
     expect(api.requests[0]!.headers.get("Authorization")).toBe(`Bearer ${token}`);
-    expect(api.requests[0]!.headers.get("X-Session-Mode")).toBe("cookie");
   });
 
   it("refreshes an expired token before the request instead of waiting for a 401", async () => {

@@ -1,6 +1,6 @@
 import createClient from "openapi-fetch";
 
-import { SESSION_HEADERS, refreshSession, setAccessToken, validAccessToken } from "~/auth/session";
+import { refreshSession, setAccessToken, validAccessToken } from "~/auth/session";
 
 import { NetworkError } from "./errors";
 import type { paths } from "./schema";
@@ -29,8 +29,6 @@ export function createAuthFetch(baseFetch: typeof fetch = (...args) => fetch(...
     const send = async (token: string | null) => {
       const request = original.clone();
       if (token) request.headers.set("Authorization", `Bearer ${token}`);
-      // Every auth call opts into cookie sessions; harmless elsewhere.
-      for (const [k, v] of Object.entries(SESSION_HEADERS)) request.headers.set(k, v);
       try {
         return await baseFetch(request);
       } catch {

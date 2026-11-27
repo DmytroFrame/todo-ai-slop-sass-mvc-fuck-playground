@@ -11,6 +11,7 @@ import { unwrap } from "~/api/errors";
 import type { components } from "~/api/schema";
 
 import { keys as accountKeys } from "../account/queries";
+import { refetchAfterMutation } from "~/api/refetch";
 
 export type Todo = components["schemas"]["Todo"];
 export type TodoPage = components["schemas"]["TodoPage"];
@@ -64,8 +65,8 @@ function rollback(queryClient: QueryClient, snapshot: Snapshot | undefined) {
 }
 
 function settle(queryClient: QueryClient) {
-  void queryClient.invalidateQueries({ queryKey: todoKeys.all });
-  void queryClient.invalidateQueries({ queryKey: accountKeys.me }); // usage counter
+  void refetchAfterMutation(queryClient, todoKeys.all);
+  void refetchAfterMutation(queryClient, accountKeys.me); // usage counter
 }
 
 let tempId = -1;

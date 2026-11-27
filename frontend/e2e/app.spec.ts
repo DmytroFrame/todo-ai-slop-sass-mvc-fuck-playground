@@ -1,6 +1,14 @@
 import { expect, test } from "@playwright/test";
 
-import { PASSWORD, addTask, emailToken, sessionCookie, signUpVerified, uniqueEmail } from "./helpers";
+import {
+  PASSWORD,
+  addTask,
+  emailToken,
+  makeAdmin,
+  sessionCookie,
+  signUpVerified,
+  uniqueEmail,
+} from "./helpers";
 
 test.beforeEach(async ({ page }) => {
   // Tests assert English copy; the language switch has its own test.
@@ -60,7 +68,7 @@ test("session lives in an httpOnly SameSite=Strict cookie and survives reloads",
   await signUpVerified(page);
 
   const cookie = await sessionCookie(page);
-  expect(cookie).toMatchObject({ httpOnly: true, sameSite: "Strict", path: "/api/v1/auth" });
+  expect(cookie).toMatchObject({ httpOnly: true, sameSite: "Strict", path: "/api/v1/auth/refresh" });
   expect(await page.evaluate(() => document.cookie)).not.toContain("taskly_refresh");
   expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain("rt_");
 
@@ -166,4 +174,59 @@ test("switching to Ukrainian translates the interface", async ({ page }) => {
   await expect(page.locator("html")).toHaveAttribute("lang", "uk");
   await page.reload();
   await expect(page.getByRole("heading", { name: "Задачі" })).toBeVisible();
+});
+
+test("see your sessions and sign out another device", async ({ page, browser }) => {
+  const email = await signUpVerified(page);
+  // A second device: its own browser context (own cookies and storage).
+  const laptop = await browser.newContext({
+    locale: "en-US",
+    userAgent: "Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0",
+  });
+  const other = await laptop.newPage();
+  await other.addInitScript(() => localStorage.setItem("taskly.locale", "en"));
+  await other.goto("/login");
+  await other.getByLabel("Email").fill(email);
+  await other.getByLabel("Password").fill(PASSWORD);
+  await other.getByRole("button", { name: "Log in" }).click();
+  await expect(other.getByPlaceholder("Add a task and press Enter…")).toBeVisible();
+
+  await page.getByRole("link", { name: "Settings" }).click();
+  const sessions = page.getByTestId("sessions").locator("li");
+  await expect(sessions).toHaveCount(2); // this browser (signup) and the laptop
+  await expect(page.getByText("this device")).toHaveCount(1);
+  await page.getByRole("button", { name: "Sign out other devices" }).click();
+  await expect(sessions).toHaveCount(1);
+
+  // The laptop is signed out on its next request.
+  await other.reload();
+  await expect(other.getByRole("heading", { name: "Welcome back" })).toBeVisible();
+  await laptop.close();
+});
+
+test("an admin can see and end other users' sessions", async ({ page, browser }) => {
+  const victim = await browser.newContext({ locale: "en-US" });
+  const victimPage = await victim.newPage();
+  await victimPage.addInitScript(() => localStorage.setItem("taskly.locale", "en"));
+  const victimEmail = await signUpVerified(victimPage);
+
+  const adminEmail = await signUpVerified(page);
+  await expect(page.getByRole("link", { name: "Admin" })).toBeHidden();
+  makeAdmin(adminEmail);
+  await page.reload();
+  await page.getByRole("link", { name: "Admin" }).click();
+
+  await page.getByRole("searchbox", { name: "Search by email or name" }).fill(victimEmail);
+  const users = page.getByTestId("admin-users").locator("tbody tr");
+  await expect(users).toHaveCount(1);
+  await users.getByRole("button", { name: victimEmail }).click();
+  await expect(page).toHaveURL(/user=\d+/);
+  const sessions = page.getByTestId("admin-sessions").locator("tbody tr");
+  await expect(sessions).toHaveCount(1);
+  await sessions.getByRole("button", { name: "End session" }).click();
+  await expect(sessions).toHaveCount(0);
+
+  await victimPage.reload();
+  await expect(victimPage.getByRole("heading", { name: "Welcome back" })).toBeVisible();
+  await victim.close();
 });

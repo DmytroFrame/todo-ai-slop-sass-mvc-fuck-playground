@@ -14,6 +14,7 @@ const VerifyEmailPage = lazy(() => import("~/features/auth/VerifyEmailPage"));
 const TodosPage = lazy(() => import("~/features/todos/TodosPage"));
 const PlansPage = lazy(() => import("~/features/account/PlansPage"));
 const SettingsPage = lazy(() => import("~/features/account/SettingsPage"));
+const AdminPage = lazy(() => import("~/features/admin/AdminPage"));
 const NotFoundPage = lazy(() => import("~/features/NotFoundPage"));
 
 export function createQueryClient(): QueryClient {
@@ -45,6 +46,7 @@ export function App(props: { queryClient?: QueryClient }) {
         <Route path="/" component={guarded(TodosPage, RequireAuth)} />
         <Route path="/plans" component={guarded(PlansPage, RequireAuth)} />
         <Route path="/settings" component={guarded(SettingsPage, RequireAuth)} />
+        <Route path="/admin" component={guarded(AdminPage, RequireAuth)} />
         <Route path="/login" component={guarded(LoginPage, GuestOnly)} />
         <Route path="/signup" component={guarded(SignupPage, GuestOnly)} />
         {/* Public pages; the API emails link to /reset-password and /verify-email. */}

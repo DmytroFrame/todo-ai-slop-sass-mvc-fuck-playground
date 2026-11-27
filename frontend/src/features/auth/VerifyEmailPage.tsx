@@ -9,6 +9,7 @@ import { AuthCard } from "~/components/Layout";
 import { errorMessage, t } from "~/i18n";
 
 import { keys } from "../account/queries";
+import { refetchAfterMutation } from "~/api/refetch";
 
 export default function VerifyEmailPage() {
   const queryClient = useQueryClient();
@@ -18,7 +19,7 @@ export default function VerifyEmailPage() {
   // The token is single-use, so confirm exactly once per page load.
   const mutation = useMutation(() => ({
     mutationFn: async () => unwrap(await api.POST("/api/v1/auth/verify-email", { body: { token } })),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: keys.me }),
+    onSuccess: () => refetchAfterMutation(queryClient, keys.me),
   }));
   onMount(() => token && mutation.mutate());
 

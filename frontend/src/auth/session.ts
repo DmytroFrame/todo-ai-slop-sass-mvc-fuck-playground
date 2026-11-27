@@ -2,8 +2,8 @@
  * Browser session.
  *
  * - Access token (JWT, 15 min) in localStorage, so a reload renders instantly.
- * - Refresh token in an httpOnly SameSite=Strict cookie set by the API
- *   (`X-Session-Mode: cookie`); JavaScript never sees it.
+ * - Refresh token in an httpOnly SameSite=Strict cookie set by the API and
+ *   scoped to POST /api/v1/auth/refresh; JavaScript never sees it.
  *
  * Refresh tokens are single-use and the API treats a replayed one as theft
  * (revoking every session). Two tabs refreshing at once would trip that, so
@@ -17,7 +17,8 @@ import { readStorage, writeStorage } from "~/lib/storage";
 
 const ACCESS_KEY = "taskly.access";
 const LOCK_NAME = "taskly.refresh";
-export const SESSION_HEADERS = { "X-Session-Mode": "cookie" } as const;
+/** The refresh endpoint requires this header (CSRF defence for the cookie). */
+const REFRESH_HEADERS = { "X-Requested-With": "taskly-web" } as const;
 
 const [accessToken, setAccessTokenSignal] = createSignal<string | null>(readStorage(ACCESS_KEY));
 export { accessToken };
@@ -64,7 +65,7 @@ export function refreshSession(fetchImpl: typeof fetch = fetch): Promise<boolean
     try {
       response = await fetchImpl(new URL("/api/v1/auth/refresh", location.origin), {
         method: "POST",
-        headers: SESSION_HEADERS,
+        headers: REFRESH_HEADERS,
         credentials: "same-origin",
       });
     } catch {

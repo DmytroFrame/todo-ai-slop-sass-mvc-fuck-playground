@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "gen:api": "openapi-typescript ../openapi/taskly.yaml -o src/api/schema.d.ts",
+    "gen:api": "openapi-typescript ../spec/api/openapi.yaml -o src/api/schema.d.ts",
     "dev": "npm run gen:api && vite",
     "build": "npm run gen:api && npm run typecheck && vite build",
     "preview": "vite preview",

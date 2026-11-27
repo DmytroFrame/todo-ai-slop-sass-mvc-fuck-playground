@@ -4,13 +4,13 @@ import { For, Show, createSignal } from "solid-js";
 
 import { api } from "~/api/client";
 import { unwrap } from "~/api/errors";
-import { endLocalSession, startSession } from "~/auth/actions";
-import { SESSION_HEADERS } from "~/auth/session";
+import { endLocalSession } from "~/auth/actions";
 import { Field, FormError } from "~/components/Field";
 import { toast } from "~/components/Toasts";
-import { errorMessage, fieldError, formatDate, t } from "~/i18n";
+import { errorMessage, fieldError, formatDate, t, tp } from "~/i18n";
 
 import { type Me, keys, useMe } from "./queries";
+import { refetchAfterMutation } from "~/api/refetch";
 
 const onlyFormError = (error: unknown, fields: string[]) =>
   error && !fields.some((f) => fieldError(error, f)) ? errorMessage(error) : undefined;
@@ -64,20 +64,28 @@ function PasswordSection() {
   const queryClient = useQueryClient();
   const [current, setCurrent] = createSignal("");
   const [next, setNext] = createSignal("");
+  const [signOutOthers, setSignOutOthers] = createSignal(false);
   const change = useMutation(() => ({
     mutationFn: async () =>
       unwrap(
         await api.POST("/api/v1/me/password", {
-          body: { current_password: current(), new_password: next() },
-          headers: SESSION_HEADERS,
+          body: {
+            current_password: current(),
+            new_password: next(),
+            sign_out_other_sessions: signOutOthers(),
+          },
         }),
       ),
-    onSuccess: (session) => {
-      // Every other session was revoked; this one continues with the fresh tokens.
-      startSession(session, queryClient);
+    onSuccess: (result) => {
+      // This session stays signed in; others only if the box was ticked.
       setCurrent("");
       setNext("");
-      toast(t("settings.passwordChanged"));
+      void refetchAfterMutation(queryClient, keys.sessions);
+      toast(
+        result.signed_out_sessions > 0
+          ? tp("settings.passwordChangedSignedOut", result.signed_out_sessions)
+          : t("settings.passwordChanged"),
+      );
     },
   }));
 
@@ -109,9 +117,19 @@ function PasswordSection() {
           onInput={(e) => setNext(e.currentTarget.value)}
           error={fieldError(change.error, "new_password")}
         />
-        <button type="submit" class="btn" disabled={change.isPending}>
-          {t("common.save")}
-        </button>
+        <label class="checkbox">
+          <input
+            type="checkbox"
+            checked={signOutOthers()}
+            onChange={(e) => setSignOutOthers(e.currentTarget.checked)}
+          />
+          {t("settings.signOutOthersToo")}
+        </label>
+        <div>
+          <button type="submit" class="btn" disabled={change.isPending}>
+            {t("common.save")}
+          </button>
+        </div>
       </form>
     </section>
   );
@@ -128,8 +146,8 @@ function TokensSection() {
     queryFn: async () => unwrap(await api.GET("/api/v1/me/tokens")).results,
   }));
   const refresh = () => {
-    void queryClient.invalidateQueries({ queryKey: keys.tokens });
-    void queryClient.invalidateQueries({ queryKey: keys.me });
+    void refetchAfterMutation(queryClient, keys.tokens);
+    void refetchAfterMutation(queryClient, keys.me);
   };
   const create = useMutation(() => ({
     mutationFn: async () => unwrap(await api.POST("/api/v1/me/tokens", { body: { name: name().trim() } })),
@@ -234,11 +252,57 @@ function TokensSection() {
   );
 }
 
+/** "Chrome on macOS"-style label from a User-Agent; good enough for a device list. */
+function describeAgent(ua: string): string {
+  if (!ua) return t("sessions.unknownDevice");
+  const browser =
+    [
+      ["Edg/", "Edge"],
+      ["OPR/", "Opera"],
+      ["Firefox/", "Firefox"],
+      ["Chrome/", "Chrome"],
+      ["Safari/", "Safari"],
+    ].find(([needle]) => ua.includes(needle!))?.[1] ?? ua.split(/[/ ]/)[0];
+  const os = [
+    ["iPhone", "iOS"],
+    ["iPad", "iPadOS"],
+    ["Android", "Android"],
+    ["Mac OS X", "macOS"],
+    ["Windows", "Windows"],
+    ["Linux", "Linux"],
+  ].find(([needle]) => ua.includes(needle!))?.[1];
+  return os ? `${browser} · ${os}` : (browser ?? ua);
+}
+
 function SessionsSection() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
-  const logoutAll = useMutation(() => ({
-    mutationFn: async () => unwrap(await api.POST("/api/v1/auth/logout-all", { headers: SESSION_HEADERS })),
+  const sessions = useQuery(() => ({
+    queryKey: keys.sessions,
+    queryFn: async () => unwrap(await api.GET("/api/v1/sessions")).results,
+  }));
+  const refresh = () => void refetchAfterMutation(queryClient, keys.sessions);
+
+  const endOne = useMutation(() => ({
+    mutationFn: async (id: number) =>
+      unwrap(await api.DELETE("/api/v1/sessions/{id}", { params: { path: { id } } })),
+    onSuccess: () => {
+      toast(t("sessions.ended"));
+      refresh();
+    },
+    onError: (error) => toast(errorMessage(error), "error"),
+  }));
+  const endOthers = useMutation(() => ({
+    mutationFn: async () =>
+      unwrap(await api.DELETE("/api/v1/sessions", { params: { query: { keep_current: true } } })),
+    onSuccess: (result) => {
+      toast(tp("sessions.endedOthers", result.deleted));
+      refresh();
+    },
+    onError: (error) => toast(errorMessage(error), "error"),
+  }));
+  const endAll = useMutation(() => ({
+    mutationFn: async () => unwrap(await api.DELETE("/api/v1/sessions")),
     onSuccess: () => {
       endLocalSession(queryClient);
       navigate("/login", { replace: true });
@@ -249,15 +313,60 @@ function SessionsSection() {
   return (
     <section class="card">
       <h2>{t("settings.sessions")}</h2>
-      <p class="muted">{t("settings.sessionsLead")}</p>
-      <button
-        type="button"
-        class="btn btn-secondary"
-        disabled={logoutAll.isPending}
-        onClick={() => logoutAll.mutate()}
-      >
-        {t("settings.logoutAll")}
-      </button>
+      <p class="muted">{t("sessions.lead")}</p>
+      <ul class="session-list" data-testid="sessions">
+        <For each={sessions.data}>
+          {(s) => (
+            <li classList={{ current: s.current }}>
+              <div>
+                <strong>{describeAgent(s.user_agent)}</strong>
+                <Show when={s.current}>
+                  {" "}
+                  <span class="badge badge-ok">{t("sessions.thisDevice")}</span>
+                </Show>
+                <div class="muted small">
+                  {s.ip || "—"} ·{" "}
+                  {t("sessions.lastActive", {
+                    date: formatDate(s.last_used_at, { dateStyle: "medium", timeStyle: "short" }),
+                  })}
+                </div>
+                <div class="muted small">
+                  {t("sessions.signedIn", { date: formatDate(s.created_at) })} ·{" "}
+                  {t("sessions.expires", { date: formatDate(s.expires_at) })}
+                </div>
+              </div>
+              <Show when={!s.current}>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-secondary"
+                  disabled={endOne.isPending}
+                  onClick={() => endOne.mutate(s.id)}
+                >
+                  {t("sessions.end")}
+                </button>
+              </Show>
+            </li>
+          )}
+        </For>
+      </ul>
+      <div class="button-row">
+        <button
+          type="button"
+          class="btn btn-secondary"
+          disabled={endOthers.isPending || (sessions.data?.length ?? 0) < 2}
+          onClick={() => endOthers.mutate()}
+        >
+          {t("sessions.endOthers")}
+        </button>
+        <button
+          type="button"
+          class="btn btn-secondary"
+          disabled={endAll.isPending}
+          onClick={() => endAll.mutate()}
+        >
+          {t("settings.logoutAll")}
+        </button>
+      </div>
     </section>
   );
 }
@@ -267,8 +376,7 @@ function DangerSection() {
   const navigate = useNavigate();
   const [password, setPassword] = createSignal("");
   const remove = useMutation(() => ({
-    mutationFn: async () =>
-      unwrap(await api.DELETE("/api/v1/me", { body: { password: password() }, headers: SESSION_HEADERS })),
+    mutationFn: async () => unwrap(await api.DELETE("/api/v1/me", { body: { password: password() } })),
     onSuccess: () => {
       endLocalSession(queryClient);
       toast(t("settings.deleted"));

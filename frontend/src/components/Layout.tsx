@@ -4,6 +4,7 @@ import { For, type JSX, Show, createEffect } from "solid-js";
 
 import { logout } from "~/auth/actions";
 import { accessToken } from "~/auth/session";
+import { useMe } from "~/features/account/queries";
 import { LOCALES, type Locale, locale, setLocale, t } from "~/i18n";
 
 import { Toasts } from "./Toasts";
@@ -23,6 +24,7 @@ function LanguageSelect() {
 export function Layout(props: RouteSectionProps) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const me = useMe();
 
   const onLogout = async () => {
     await logout(queryClient);
@@ -49,6 +51,9 @@ export function Layout(props: RouteSectionProps) {
               </A>
               <A href="/plans">{t("nav.plans")}</A>
               <A href="/settings">{t("nav.settings")}</A>
+              <Show when={me.data?.is_admin}>
+                <A href="/admin">{t("nav.admin")}</A>
+              </Show>
             </Show>
             <LanguageSelect />
             <Show when={accessToken()}>

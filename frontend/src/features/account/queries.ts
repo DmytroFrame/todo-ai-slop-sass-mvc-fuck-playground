@@ -13,6 +13,7 @@ export const keys = {
   me: ["me"] as const,
   plans: ["plans"] as const,
   tokens: ["tokens"] as const,
+  sessions: ["sessions"] as const,
 };
 
 /** The signed-in user with plan and usage; disabled while logged out. */

@@ -1,8 +1,8 @@
 # Taskly web app
 
-Browser client for the Taskly API. It works with **either backend** — C (`../c-api`)
-or Rust (`../rs-api`) — because both implement the same contract,
-[`../openapi/taskly.yaml`](../openapi/taskly.yaml).
+Browser client for the Taskly API. It works with **any conformant backend** — C, Rust
+or Django in [`../backends`](../backends) — because they all implement one contract,
+[`../spec/api/openapi.yaml`](../spec/api/openapi.yaml).
 
 | Concern | Choice |
 |---|---|
@@ -35,13 +35,19 @@ built app with nginx on <http://localhost:3000> and proxies `/api` to `API_UPSTR
 ## Sessions
 
 - **Access token** (JWT, 15 min) in `localStorage`, so a reload renders instantly.
-- **Refresh token** in an httpOnly `SameSite=Strict` cookie set by the API
-  (`X-Session-Mode: cookie`). JavaScript can never read it.
+- **Refresh token** in an httpOnly `SameSite=Strict` cookie set by the API and
+  scoped to `POST /api/v1/auth/refresh` (sent with `X-Requested-With`). JavaScript
+  can never read it, and the browser sends it nowhere else.
 - `src/api/client.ts` attaches the token, refreshes it shortly before expiry, and on a
   401 refreshes once and retries.
 - Refresh tokens are single-use and a replay revokes every session, so refreshes are
   serialized across tabs with the Web Locks API (`src/auth/session.ts`). The e2e test
   "tabs refreshing at the same time…" fails without the lock.
+- **Settings → Sessions** lists every signed-in device (from `GET /api/v1/sessions`) and
+  ends one, all others, or all. Admins get an **Admin** page with every user and
+  session (`/api/v1/admin/*`).
+- `src/api/refetch.ts` re-reads server state after mutations without racing a
+  still-running first fetch (an e2e run under load caught that race).
 - nginx sends a strict Content-Security-Policy (`script-src 'self'`, no inline code),
   which limits what an XSS could do with the short-lived access token.
 
@@ -53,19 +59,20 @@ built app with nginx on <http://localhost:3000> and proxies `/api` to `API_UPSTR
 | `npm run build` | generate API types, type-check, production build to `dist/` |
 | `npm test` | unit tests (token refresh logic, i18n completeness and plurals) |
 | `npm run lint` / `npm run format` | ESLint (incl. Solid reactivity rules) / Prettier |
-| `scripts/e2e.sh <taskly-api binary> <postgres url>` | build, start that backend, run Playwright |
+| `scripts/e2e.sh <taskly-api executable> <database url>` | build, start that backend, run Playwright |
 
 ```bash
 npx playwright install chromium   # once
-scripts/e2e.sh ../c-api/build/taskly-api      postgresql://localhost/taskly_c_e2e
-scripts/e2e.sh ../rs-api/target/release/taskly-api postgresql://localhost/taskly_rs_e2e
+scripts/e2e.sh ../backends/c/build/taskly-api            postgresql://localhost/taskly_c_e2e
+scripts/e2e.sh ../backends/rust/target/release/taskly-api postgresql://localhost/taskly_rs_e2e
+scripts/e2e.sh ../backends/django/bin/taskly-api          postgresql://localhost/taskly_dj_e2e
 ```
 
 ## Changing the API
 
-1. Edit `../openapi/taskly.yaml`.
+1. Edit `../spec/api/openapi.yaml` (and `../spec/conformance`).
 2. `npm run gen:api` — TypeScript now flags every call site that no longer matches.
-3. Implement the change in both backends; `../c-api/tests/integration_test.py` checks both.
+3. Implement the change in every backend; `../spec/conformance/run.py c rust django` checks them.
 
 ## Adding a language
 
@@ -78,7 +85,7 @@ every translation keeps the `{placeholders}` of the English text.
 ```
 src/api/          generated schema types, fetch client with auth/refresh, ApiError
 src/auth/         session (tokens, cross-tab refresh), login/signup/logout actions
-src/features/     auth, todos, account pages (+ their queries/mutations)
+src/features/     auth, todos, account (settings, sessions, plans), admin
 src/components/   Layout & route guards, Field, Dialog (native <dialog>), Toasts
 src/i18n/         en (source of keys), uk, t()/tp()/formatDate, API message mapping
 src/styles/       app.css

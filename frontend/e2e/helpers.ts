@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 
 import { type Page, expect } from "@playwright/test";
@@ -51,4 +52,11 @@ export async function addTask(page: Page, title: string): Promise<void> {
 
 export async function sessionCookie(page: Page) {
   return (await page.context().cookies()).find((c) => c.name === "taskly_refresh" && c.value !== "");
+}
+
+/** Grant admin rights through the backend's standard CLI (`make-admin`, spec/README.md §7). */
+export function makeAdmin(email: string): void {
+  const cmd = process.env.BACKEND_CMD;
+  if (!cmd) throw new Error("BACKEND_CMD must point to the backend executable");
+  execFileSync(cmd, ["make-admin", email], { stdio: "pipe" });
 }
