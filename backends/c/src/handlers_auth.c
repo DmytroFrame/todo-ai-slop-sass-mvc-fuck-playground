@@ -16,7 +16,7 @@
 
 #define VERIFY_TTL (3 * 24 * 3600)
 #define RESET_TTL (60 * 60)
-#define EMAIL_COOLDOWN 60
+#define EMAIL_COOLDOWN "60"  /* seconds, spliced into SQL */
 
 static const char *PURPOSE_VERIFY = "verify_email";
 static const char *PURPOSE_RESET = "password_reset";
@@ -43,7 +43,7 @@ static char *email_token_create(ctx_t *ctx, int64_t user_id, const char *purpose
     const char *params[] = {uid, purpose, hash, ttl};
     if (!db_exec(ctx->db,
                  "INSERT INTO email_tokens (user_id, purpose, token_hash, expires_at) "
-                 "VALUES ($1, $2, $3, now() + make_interval(secs => $4::int))",
+                 "VALUES ($1, $2, $3, @IN_SECS($4))",
                  4, params)) {
         free(raw);
         return NULL;
@@ -53,17 +53,16 @@ static char *email_token_create(ctx_t *ctx, int64_t user_id, const char *purpose
 
 /* Seconds until another email of this purpose may be sent (0 = allowed now). */
 static int email_cooldown_left(ctx_t *ctx, int64_t user_id, const char *purpose) {
-    char uid[24], cd[16];
+    char uid[24];
     snprintf(uid, sizeof uid, "%lld", (long long)user_id);
-    snprintf(cd, sizeof cd, "%d", EMAIL_COOLDOWN);
-    const char *params[] = {uid, purpose, cd};
-    PGresult *r = db_query(ctx->db,
-                           "SELECT CEIL(EXTRACT(EPOCH FROM (MAX(created_at) + make_interval(secs => $3::int) - now())))::int AS left "
+    const char *params[] = {uid, purpose};
+    db_result_t *r = db_query(ctx->db,
+                           "SELECT @SECS_UNTIL(@PLUS(MAX(created_at), '" EMAIL_COOLDOWN " seconds')) AS left "
                            "FROM email_tokens WHERE user_id = $1 AND purpose = $2",
-                           3, params);
+                           2, params);
     if (!r) return 0;
     long long left = db_int(r, 0, "left");
-    PQclear(r);
+    db_result_free(r);
     return left > 0 ? (int)left : 0;
 }
 
@@ -85,11 +84,11 @@ static void send_verification_email(ctx_t *ctx, const user_t *user) {
 /* Look up a user by (normalized) email. */
 static bool user_by_email(ctx_t *ctx, const char *email, user_t *out, char **password_hash_out) {
     const char *params[] = {email};
-    PGresult *r = db_query(ctx->db, "SELECT " USER_COLUMNS ", password_hash FROM users WHERE email = $1", 1, params);
+    db_result_t *r = db_query(ctx->db, "SELECT " USER_COLUMNS ", password_hash FROM users WHERE email = $1", 1, params);
     if (!r) return false;
     bool ok = user_from_row(r, 0, out);
     if (ok && password_hash_out) *password_hash_out = xstrdup(db_str(r, 0, "password_hash"));
-    PQclear(r);
+    db_result_free(r);
     return ok;
 }
 
@@ -118,7 +117,7 @@ void h_signup(ctx_t *ctx) {
     } else {
         char *hash = password_hash(password, &g_config.argon2);
         const char *params[] = {trimmed, hash, full_name ? full_name : ""};
-        PGresult *r = db_query(ctx->db,
+        db_result_t *r = db_query(ctx->db,
                                "INSERT INTO users (email, password_hash, full_name) VALUES ($1, $2, $3) "
                                "RETURNING " USER_COLUMNS,
                                3, params);
@@ -133,7 +132,7 @@ void h_signup(ctx_t *ctx) {
             }
         } else {
             user_from_row(r, 0, &user);
-            PQclear(r);
+            db_result_free(r);
             send_verification_email(ctx, &user);
             cJSON *session = session_start(ctx, &user);
             if (session) respond_json(ctx, 201, session);
@@ -178,7 +177,7 @@ void h_login(ctx_t *ctx) {
             free(rehash);
         }
         const char *params[] = {uid};
-        db_exec(ctx->db, "UPDATE users SET last_login_at = now() WHERE id = $1", 1, params);
+        db_exec(ctx->db, "UPDATE users SET last_login_at = @NOW WHERE id = $1", 1, params);
         cJSON *session = session_start(ctx, &user);
         if (session) respond_json(ctx, 200, session);
         else respond_server_error(ctx);
@@ -223,10 +222,10 @@ void h_refresh(ctx_t *ctx) {
         return;
     }
     const char *params[] = {hash};
-    PGresult *r = db_query(ctx->db,
+    db_result_t *r = db_query(ctx->db,
                            "SELECT s.id, s.user_id, " SESSION_ALIVE("s.") " AS alive, u.is_active "
                            "FROM sessions s JOIN users u ON u.id = s.user_id "
-                           "WHERE s.refresh_token_hash = $1 FOR UPDATE OF s",
+                           "WHERE s.refresh_token_hash = $1 @FOR_UPDATE_OF(s)",
                            1, params);
     if (!r) {
         db_rollback(ctx->db);
@@ -234,17 +233,17 @@ void h_refresh(ctx_t *ctx) {
         return;
     }
 
-    if (PQntuples(r) == 0) {
-        PQclear(r);
+    if (db_rows(r) == 0) {
+        db_result_free(r);
         /* Not the current token. If it's the previous one, the token was copied. */
-        PGresult *reuse = db_query(ctx->db,
+        db_result_t *reuse = db_query(ctx->db,
                                    "DELETE FROM sessions WHERE previous_refresh_token_hash = $1 RETURNING id, user_id",
                                    1, params);
-        if (reuse && PQntuples(reuse) > 0) {
+        if (reuse && db_rows(reuse) > 0) {
             log_info("refresh token replay for user %s: ended session %s",
                      db_str(reuse, 0, "user_id"), db_str(reuse, 0, "id"));
         }
-        if (reuse) PQclear(reuse);
+        if (reuse) db_result_free(reuse);
         db_commit(ctx->db);
         refresh_rejected(ctx);
         return;
@@ -255,7 +254,7 @@ void h_refresh(ctx_t *ctx) {
     bool alive = db_bool(r, 0, "alive") && db_bool(r, 0, "is_active");
     char sid[24];
     snprintf(sid, sizeof sid, "%lld", (long long)session_id);
-    PQclear(r);
+    db_result_free(r);
 
     if (!alive) {
         const char *del[] = {sid};
@@ -274,7 +273,7 @@ void h_refresh(ctx_t *ctx) {
     const char *update[] = {sid, fresh_hash, ua_short, ctx->req->client_ip};
     bool ok = db_exec(ctx->db,
                       "UPDATE sessions SET previous_refresh_token_hash = refresh_token_hash, "
-                      "refresh_token_hash = $2, last_used_at = now(), user_agent = $3, ip = $4 WHERE id = $1",
+                      "refresh_token_hash = $2, last_used_at = @NOW, user_agent = $3, ip = $4 WHERE id = $1",
                       4, update) &&
               db_commit(ctx->db);
     if (ok) {
@@ -295,14 +294,14 @@ static int64_t email_token_consume(ctx_t *ctx, const char *raw, const char *purp
     char hash[65];
     crypto_sha256_hex(raw, hash);
     const char *params[] = {hash, purpose};
-    PGresult *r = db_query(ctx->db,
-                           "UPDATE email_tokens SET used_at = now() "
-                           "WHERE token_hash = $1 AND purpose = $2 AND used_at IS NULL AND expires_at > now() "
+    db_result_t *r = db_query(ctx->db,
+                           "UPDATE email_tokens SET used_at = @NOW "
+                           "WHERE token_hash = $1 AND purpose = $2 AND used_at IS NULL AND expires_at > @NOW "
                            "RETURNING user_id",
                            2, params);
     if (!r) return -1;
-    int64_t uid = PQntuples(r) == 1 ? db_int(r, 0, "user_id") : 0;
-    PQclear(r);
+    int64_t uid = db_rows(r) == 1 ? db_int(r, 0, "user_id") : 0;
+    db_result_free(r);
     return uid;
 }
 
@@ -329,7 +328,7 @@ void h_verify_email(ctx_t *ctx) {
     char ids[24];
     snprintf(ids, sizeof ids, "%lld", (long long)uid);
     const char *params[] = {ids};
-    PGresult *r = db_query(ctx->db, "UPDATE users SET email_verified = TRUE WHERE id = $1 RETURNING " USER_COLUMNS,
+    db_result_t *r = db_query(ctx->db, "UPDATE users SET email_verified = TRUE WHERE id = $1 RETURNING " USER_COLUMNS,
                            1, params);
     user_t user = {0};
     if (r && user_from_row(r, 0, &user)) {
@@ -340,7 +339,7 @@ void h_verify_email(ctx_t *ctx) {
     } else {
         respond_server_error(ctx);
     }
-    if (r) PQclear(r);
+    if (r) db_result_free(r);
 }
 
 /* POST /auth/resend-verification */
@@ -445,7 +444,7 @@ void h_password_reset_confirm(ctx_t *ctx) {
             bool ok = db_exec(ctx->db, "UPDATE users SET password_hash = $2, email_verified = TRUE WHERE id = $1",
                               2, params) &&
                       db_exec(ctx->db,
-                              "UPDATE email_tokens SET used_at = now() "
+                              "UPDATE email_tokens SET used_at = @NOW "
                               "WHERE user_id = $1 AND purpose = 'password_reset' AND used_at IS NULL",
                               1, params) &&
                       db_exec(ctx->db, "DELETE FROM sessions WHERE user_id = $1", 1, params) &&
@@ -460,6 +459,6 @@ void h_password_reset_confirm(ctx_t *ctx) {
         }
         user_free(&user);
     }
-    if (PQtransactionStatus(ctx->db) != PQTRANS_IDLE) db_rollback(ctx->db);
+    if (db_in_transaction(ctx->db)) db_rollback(ctx->db);
     cJSON_Delete(body);
 }

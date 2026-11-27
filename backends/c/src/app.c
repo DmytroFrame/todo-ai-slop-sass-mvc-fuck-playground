@@ -237,8 +237,8 @@ static char *dup_or_empty(const char *s) {
     return xstrdup(s ? s : "");
 }
 
-bool user_from_row(const PGresult *r, int row, user_t *out) {
-    if (row >= PQntuples(r)) return false;
+bool user_from_row(const db_result_t *r, int row, user_t *out) {
+    if (row >= db_rows(r)) return false;
     out->id = db_int(r, row, "id");
     out->email = dup_or_empty(db_str(r, row, "email"));
     out->full_name = dup_or_empty(db_str(r, row, "full_name"));
@@ -270,14 +270,14 @@ cJSON *user_to_json(const user_t *u) {
     return o;
 }
 
-bool user_load(PGconn *db, int64_t id, user_t *out) {
+bool user_load(db_conn_t *db, int64_t id, user_t *out) {
     char ids[24];
     snprintf(ids, sizeof ids, "%lld", (long long)id);
     const char *params[] = {ids};
-    PGresult *r = db_query(db, "SELECT " USER_COLUMNS " FROM users WHERE id = $1", 1, params);
+    db_result_t *r = db_query(db, "SELECT " USER_COLUMNS " FROM users WHERE id = $1", 1, params);
     if (!r) return false;
     bool ok = user_from_row(r, 0, out);
-    PQclear(r);
+    db_result_free(r);
     return ok;
 }
 
@@ -346,7 +346,7 @@ cJSON *session_start(ctx_t *ctx, const user_t *user) {
     char ua_short[256];
     snprintf(ua_short, sizeof ua_short, "%s", ua && utf8_valid(ua) ? ua : "");
     const char *params[] = {uid, hash, ua_short, ctx->req->client_ip};
-    PGresult *r = db_query(ctx->db,
+    db_result_t *r = db_query(ctx->db,
                            "INSERT INTO sessions (user_id, refresh_token_hash, user_agent, ip) "
                            "VALUES ($1, $2, $3, $4) RETURNING id",
                            4, params);
@@ -355,7 +355,7 @@ cJSON *session_start(ctx_t *ctx, const user_t *user) {
         return NULL;
     }
     int64_t session_id = db_int(r, 0, "id");
-    PQclear(r);
+    db_result_free(r);
 
     session_cookie_set(ctx, refresh);
     free(refresh);
@@ -370,14 +370,14 @@ static bool auth_api_token(ctx_t *ctx, const char *raw) {
     char hash[65];
     crypto_sha256_hex(raw, hash);
     const char *params[] = {hash};
-    PGresult *r = db_query(ctx->db,
-                           "UPDATE api_tokens SET last_used_at = now() WHERE key_hash = $1 "
+    db_result_t *r = db_query(ctx->db,
+                           "UPDATE api_tokens SET last_used_at = @NOW WHERE key_hash = $1 "
                            "RETURNING user_id",
                            1, params);
     if (!r) return false;
-    bool found = PQntuples(r) == 1;
+    bool found = db_rows(r) == 1;
     int64_t uid = found ? db_int(r, 0, "user_id") : 0;
-    PQclear(r);
+    db_result_free(r);
     if (!found || !user_load(ctx->db, uid, &ctx->user)) return false;
     ctx->auth = AUTH_API_TOKEN;
     return true;
@@ -391,12 +391,12 @@ static bool auth_jwt(ctx_t *ctx, const char *raw) {
     snprintf(uid, sizeof uid, "%lld", (long long)claims.user_id);
     snprintf(sid, sizeof sid, "%lld", (long long)claims.session_id);
     const char *params[] = {sid, uid};
-    PGresult *r = db_query(ctx->db,
+    db_result_t *r = db_query(ctx->db,
                            "SELECT 1 FROM sessions WHERE id = $1 AND user_id = $2 AND " SESSION_ALIVE(""),
                            2, params);
     if (!r) return false;
-    bool alive = PQntuples(r) == 1;
-    PQclear(r);
+    bool alive = db_rows(r) == 1;
+    db_result_free(r);
     if (!alive || !user_load(ctx->db, claims.user_id, &ctx->user)) return false;
     ctx->auth = AUTH_JWT;
     ctx->session_id = claims.session_id;
@@ -496,8 +496,31 @@ static void apply_cors(ctx_t *ctx) {
     http_response_add_header(ctx->res, "Access-Control-Max-Age", "600");
 }
 
+/* Server-Timing: where this request spent its time (Chrome DevTools and k6 read it). */
+static void add_server_timing(ctx_t *ctx, double started) {
+    double total = now_monotonic_ms() - started;
+    double app = total - g_timing.db_ms - g_timing.pool_ms - g_timing.hash_ms;
+    char value[256];
+    snprintf(value, sizeof value,
+             "db;dur=%.3f;desc=\"%d queries\", pool;dur=%.3f, hash;dur=%.3f, app;dur=%.3f, total;dur=%.3f",
+             g_timing.db_ms, g_timing.db_queries, g_timing.pool_ms, g_timing.hash_ms, app < 0 ? 0 : app, total);
+    http_response_add_header(ctx->res, "Server-Timing", value);
+}
+
+static void handle(ctx_t *ctx);
+
 void app_handle(http_request_t *req, http_response_t *res) {
     ctx_t ctx = {.req = req, .res = res, .auth = AUTH_NONE};
+    double started = now_monotonic_ms();
+    memset(&g_timing, 0, sizeof g_timing);
+    handle(&ctx);
+    if (g_config.server_timing) add_server_timing(&ctx, started);
+}
+
+static void handle(ctx_t *ctx_ptr) {
+    ctx_t ctx = *ctx_ptr;
+    http_request_t *req = ctx.req;
+    http_response_t *res = ctx.res;
     apply_cors(&ctx);
 
     const char *method = strcmp(req->method, "HEAD") == 0 ? "GET" : req->method;

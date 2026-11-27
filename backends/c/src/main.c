@@ -25,17 +25,17 @@ static int make_admin(const char *email_in) {
     char *email = xstrdup(email_in);
     char *trimmed = str_trim(email);
     str_tolower(trimmed);
-    PGconn *conn = db_acquire();
+    db_conn_t *conn = db_acquire();
     const char *params[] = {trimmed};
-    PGresult *r = db_query(conn, "UPDATE users SET is_admin = TRUE WHERE email = $1 RETURNING id", 1, params);
+    db_result_t *r = db_query(conn, "UPDATE users SET is_admin = TRUE WHERE email = $1 RETURNING id", 1, params);
     int rc = 1;
-    if (r && PQntuples(r) == 1) {
+    if (r && db_rows(r) == 1) {
         printf("%s is now an admin\n", trimmed);
         rc = 0;
     } else if (r) {
         fprintf(stderr, "no user with email %s\n", trimmed);
     }
-    if (r) PQclear(r);
+    if (r) db_result_free(r);
     db_release(conn);
     free(email);
     return rc;
@@ -57,7 +57,7 @@ int main(int argc, char **argv) {
         return rc;
     }
 
-    PGconn *conn = db_acquire();
+    db_conn_t *conn = db_acquire();
     bool migrated = db_migrate(conn);
     db_release(conn);
     if (!migrated) {

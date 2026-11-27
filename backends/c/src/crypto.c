@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "db.h"
 #include "util.h"
 
 void crypto_random(unsigned char *buf, size_t len) {
@@ -226,7 +227,10 @@ static bool phc_parse(const char *encoded, phc_t *out) {
 char *password_hash(const char *password, const argon2_params_t *params) {
     unsigned char salt[ARGON2_SALT_LEN], hash[ARGON2_HASH_LEN];
     crypto_random(salt, sizeof salt);
-    if (!argon2id_raw(password, salt, sizeof salt, params, hash, sizeof hash)) return NULL;
+    double started = now_monotonic_ms();
+    bool derived = argon2id_raw(password, salt, sizeof salt, params, hash, sizeof hash);
+    g_timing.hash_ms += now_monotonic_ms() - started;
+    if (!derived) return NULL;
     char *salt_b64 = b64_nopad(salt, sizeof salt);
     char *hash_b64 = b64_nopad(hash, sizeof hash);
     char *encoded = xasprintf("$argon2id$v=19$m=%u,t=%u,p=%u$%s$%s", params->memory_kib, params->iterations,
@@ -236,7 +240,16 @@ char *password_hash(const char *password, const argon2_params_t *params) {
     return encoded;
 }
 
+static bool password_verify_untimed(const char *password, const char *encoded);
+
 bool password_verify(const char *password, const char *encoded) {
+    double started = now_monotonic_ms();
+    bool ok = password_verify_untimed(password, encoded);
+    g_timing.hash_ms += now_monotonic_ms() - started;
+    return ok;
+}
+
+static bool password_verify_untimed(const char *password, const char *encoded) {
     if (!password || !encoded) return false;
     if (strncmp(encoded, "pbkdf2_sha256$", 14) == 0) return pbkdf2_verify(password, encoded);
     phc_t phc;

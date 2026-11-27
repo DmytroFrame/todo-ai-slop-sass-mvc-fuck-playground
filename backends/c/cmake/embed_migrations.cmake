@@ -1,8 +1,8 @@
-# Generates a C source that embeds every spec/db/migrations/postgres/NNNN_name.sql file.
-# Usage: cmake -DOUT=<file.c> -DFILES=<a.sql|b.sql|…> -P embed_migrations.cmake
+# Generates a C source that embeds every NNNN_name.sql file of one engine directory.
+# Usage: cmake -DOUT=<file.c> -DENGINE=<POSTGRES|SQLITE> -DFILES=<a.sql|b.sql|…> -P embed_migrations.cmake
 string(REPLACE "|" ";" FILES "${FILES}")
 list(SORT FILES)
-set(source "/* Generated from spec/db/migrations/postgres; do not edit. */\n#include \"migrations.h\"\n\n")
+set(source "/* Generated from spec/db/migrations; do not edit. */\n#include \"migrations.h\"\n\n")
 set(table "")
 set(count 0)
 foreach(file IN LISTS FILES)
@@ -26,5 +26,5 @@ endforeach()
 if(count EQUAL 0)
   message(FATAL_ERROR "no migrations found")
 endif()
-string(APPEND source "\nconst migration_t MIGRATIONS[] = {\n${table}};\nconst int MIGRATION_COUNT = ${count};\n")
+string(APPEND source "\nconst migration_t MIGRATIONS_${ENGINE}[] = {\n${table}};\nconst int MIGRATION_COUNT_${ENGINE} = ${count};\n")
 file(WRITE "${OUT}" "${source}")

@@ -1,11 +1,11 @@
 #ifndef TASKLY_APP_H
 #define TASKLY_APP_H
 
-#include <libpq-fe.h>
 #include <stdbool.h>
 #include <stdint.h>
 
 #include "cJSON.h"
+#include "db.h"
 #include "http.h"
 
 typedef struct {
@@ -24,7 +24,7 @@ typedef enum { AUTH_NONE, AUTH_JWT, AUTH_API_TOKEN } auth_method_t;
 typedef struct {
     http_request_t *req;
     http_response_t *res;
-    PGconn *db;
+    db_conn_t *db;
     user_t user;               /* valid when auth != AUTH_NONE */
     auth_method_t auth;
     int64_t session_id;        /* the JWT's session (AUTH_JWT only) */
@@ -61,23 +61,24 @@ bool path_id(ctx_t *ctx, const char *name, char out[24]);
 /* Escape LIKE metacharacters and wrap in %…%. Caller frees. */
 char *like_pattern(const char *q);
 
-/* ---- timestamps: every API timestamp is rendered by Postgres like this ---- */
-#define SQL_TS(expr) "to_char((" expr ") AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"
+/* ---- timestamps: every API timestamp is rendered by the database (see db.h markers) ---- */
+#define SQL_TS(expr) "@TS(" expr ")"
 
 /* ---- users ---- */
 #define USER_COLUMNS \
     "id, email, full_name, email_verified, plan, is_admin, is_active, " SQL_TS("created_at") " AS created_at"
 
-bool user_from_row(const PGresult *r, int row, user_t *out);
+bool user_from_row(const db_result_t *r, int row, user_t *out);
 void user_free(user_t *u);
 cJSON *user_to_json(const user_t *u);
 /* Load a user by id; false if missing. */
-bool user_load(PGconn *db, int64_t id, user_t *out);
+bool user_load(db_conn_t *db, int64_t id, user_t *out);
 
 /* ---- sessions (spec/README.md §1) ---- */
-#define SESSION_IDLE_SQL "interval '365 days'"
-/* SQL condition: the session row `s` is still alive. */
-#define SESSION_ALIVE(s) s "last_used_at > now() - " SESSION_IDLE_SQL
+/* SQL condition: the session row with table prefix `s` is still alive. */
+#define SESSION_ALIVE(s) s "last_used_at > @AGO('365 days')"
+/* SQL expression: when that session expires if unused. */
+#define SESSION_EXPIRES(s) "@PLUS(" s "last_used_at, '365 days')"
 
 /*
  * Create a session for `user` (login/signup): stores it, sets the refresh cookie

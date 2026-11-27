@@ -13,9 +13,9 @@
 #define SESSION_COLUMNS                                                         \
     "s.id, " SQL_TS("s.created_at") " AS created_at, "                          \
     SQL_TS("s.last_used_at") " AS last_used_at, "                               \
-    SQL_TS("s.last_used_at + " SESSION_IDLE_SQL) " AS expires_at, s.user_agent, s.ip"
+    SQL_TS(SESSION_EXPIRES("s.")) " AS expires_at, s.user_agent, s.ip"
 
-static cJSON *session_row_to_json(const PGresult *r, int row) {
+static cJSON *session_row_to_json(const db_result_t *r, int row) {
     cJSON *o = cJSON_CreateObject();
     cJSON_AddNumberToObject(o, "id", (double)db_int(r, row, "id"));
     cJSON_AddStringToObject(o, "created_at", db_str(r, row, "created_at"));
@@ -33,13 +33,13 @@ static void ids_of(const ctx_t *ctx, char uid[24], char sid[24]) {
 
 /* Number of rows a DELETE affected, or -1 on error (already responded 500). */
 static long long delete_count(ctx_t *ctx, const char *sql, int nparams, const char *const *params) {
-    PGresult *r = db_query(ctx->db, sql, nparams, params);
+    db_result_t *r = db_query(ctx->db, sql, nparams, params);
     if (!r) {
         respond_server_error(ctx);
         return -1;
     }
-    long long n = strtoll(PQcmdTuples(r), NULL, 10);
-    PQclear(r);
+    long long n = db_affected(r);
+    db_result_free(r);
     return n;
 }
 
@@ -49,7 +49,7 @@ void h_sessions_list(ctx_t *ctx) {
     char uid[24], sid[24];
     ids_of(ctx, uid, sid);
     const char *params[] = {uid};
-    PGresult *r = db_query(ctx->db,
+    db_result_t *r = db_query(ctx->db,
                            "SELECT " SESSION_COLUMNS " FROM sessions s WHERE s.user_id = $1 "
                            "ORDER BY s.last_used_at DESC, s.id DESC",
                            1, params);
@@ -58,12 +58,12 @@ void h_sessions_list(ctx_t *ctx) {
         return;
     }
     cJSON *results = cJSON_CreateArray();
-    for (int i = 0; i < PQntuples(r); i++) {
+    for (int i = 0; i < db_rows(r); i++) {
         cJSON *s = session_row_to_json(r, i);
         cJSON_AddBoolToObject(s, "current", db_int(r, i, "id") == ctx->session_id);
         cJSON_AddItemToArray(results, s);
     }
-    PQclear(r);
+    db_result_free(r);
     cJSON *o = cJSON_CreateObject();
     cJSON_AddItemToObject(o, "results", results);
     respond_json(ctx, 200, o);
@@ -144,20 +144,20 @@ void h_admin_users(ctx_t *ctx) {
     snprintf(off, sizeof off, "%d", offset);
     const char *params[] = {pattern, lim, off};
 
-    PGresult *count = db_query(ctx->db,
-                               "SELECT count(*) AS n FROM users WHERE email ILIKE $1 OR full_name ILIKE $1",
+    db_result_t *count = db_query(ctx->db,
+                               "SELECT count(*) AS n FROM users WHERE email @ILIKE($1) OR full_name @ILIKE($1)",
                                1, params);
-    PGresult *rows = count ? db_query(ctx->db,
+    db_result_t *rows = count ? db_query(ctx->db,
                                       "SELECT " USER_COLUMNS ", " SQL_TS("last_login_at") " AS last_login_at, "
                                       "(SELECT count(*) FROM sessions s WHERE s.user_id = users.id AND "
                                       SESSION_ALIVE("s.") ") AS session_count "
-                                      "FROM users WHERE email ILIKE $1 OR full_name ILIKE $1 "
+                                      "FROM users WHERE email @ILIKE($1) OR full_name @ILIKE($1) "
                                       "ORDER BY users.created_at DESC, users.id DESC LIMIT $2 OFFSET $3",
                                       3, params)
                            : NULL;
     if (count && rows) {
         cJSON *results = cJSON_CreateArray();
-        for (int i = 0; i < PQntuples(rows); i++) {
+        for (int i = 0; i < db_rows(rows); i++) {
             user_t u = {0};
             user_from_row(rows, i, &u);
             cJSON *o = user_to_json(&u);
@@ -173,8 +173,8 @@ void h_admin_users(ctx_t *ctx) {
     } else {
         respond_server_error(ctx);
     }
-    if (count) PQclear(count);
-    if (rows) PQclear(rows);
+    if (count) db_result_free(count);
+    if (rows) db_result_free(rows);
     free(pattern);
 }
 
@@ -183,13 +183,13 @@ void h_admin_delete_user_sessions(ctx_t *ctx) {
     char id[24];
     if (!path_id(ctx, "id", id)) return;
     const char *params[] = {id};
-    PGresult *r = db_query(ctx->db, "SELECT 1 FROM users WHERE id = $1", 1, params);
+    db_result_t *r = db_query(ctx->db, "SELECT 1 FROM users WHERE id = $1", 1, params);
     if (!r) {
         respond_server_error(ctx);
         return;
     }
-    bool exists = PQntuples(r) == 1;
-    PQclear(r);
+    bool exists = db_rows(r) == 1;
+    db_result_free(r);
     if (!exists) {
         respond_not_found(ctx);
         return;
@@ -214,9 +214,9 @@ void h_admin_sessions(ctx_t *ctx) {
     snprintf(off, sizeof off, "%d", offset);
     const char *params[] = {uid, lim, off};
 
-#define ADMIN_SESSION_FILTER "WHERE ($1::bigint = 0 OR s.user_id = $1::bigint) AND " SESSION_ALIVE("s.")
-    PGresult *count = db_query(ctx->db, "SELECT count(*) AS n FROM sessions s " ADMIN_SESSION_FILTER, 1, params);
-    PGresult *rows = count ? db_query(ctx->db,
+#define ADMIN_SESSION_FILTER "WHERE (@INT($1) = 0 OR s.user_id = @INT($1)) AND " SESSION_ALIVE("s.")
+    db_result_t *count = db_query(ctx->db, "SELECT count(*) AS n FROM sessions s " ADMIN_SESSION_FILTER, 1, params);
+    db_result_t *rows = count ? db_query(ctx->db,
                                       "SELECT " SESSION_COLUMNS ", u.id AS user_id, u.email "
                                       "FROM sessions s JOIN users u ON u.id = s.user_id " ADMIN_SESSION_FILTER
                                       " ORDER BY s.last_used_at DESC, s.id DESC LIMIT $2 OFFSET $3",
@@ -225,7 +225,7 @@ void h_admin_sessions(ctx_t *ctx) {
 #undef ADMIN_SESSION_FILTER
     if (count && rows) {
         cJSON *results = cJSON_CreateArray();
-        for (int i = 0; i < PQntuples(rows); i++) {
+        for (int i = 0; i < db_rows(rows); i++) {
             cJSON *s = session_row_to_json(rows, i);
             cJSON *user = cJSON_AddObjectToObject(s, "user");
             cJSON_AddNumberToObject(user, "id", (double)db_int(rows, i, "user_id"));
@@ -236,8 +236,8 @@ void h_admin_sessions(ctx_t *ctx) {
     } else {
         respond_server_error(ctx);
     }
-    if (count) PQclear(count);
-    if (rows) PQclear(rows);
+    if (count) db_result_free(count);
+    if (rows) db_result_free(rows);
 }
 
 /* DELETE /admin/sessions/:id */

@@ -95,5 +95,6 @@ bool config_load(void) {
     ok &= env_int("AUTH_RATE_LIMIT", 30, 0, 100000, &c->auth_rate_limit);
     /* Browsers only send Secure cookies over HTTPS; allow plain HTTP in local development. */
     c->cookie_secure = env_bool("COOKIE_SECURE", !c->debug);
+    c->server_timing = env_bool("SERVER_TIMING", false);
     return ok;
 }

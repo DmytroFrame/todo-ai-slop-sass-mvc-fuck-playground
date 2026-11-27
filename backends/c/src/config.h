@@ -33,6 +33,7 @@ typedef struct {
 
     int auth_rate_limit;        /* requests per minute per IP on auth endpoints */
     bool cookie_secure;         /* Secure flag on the refresh-token cookie */
+    bool server_timing;         /* add a Server-Timing header (db, pool, hash, app) */
 } config_t;
 
 extern config_t g_config;

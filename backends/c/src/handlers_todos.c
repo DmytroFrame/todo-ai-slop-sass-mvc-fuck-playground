@@ -14,7 +14,7 @@
 #define MAX_TITLE 200
 #define MAX_NOTES 10000
 #define TODO_COLUMNS                                                                    \
-    "id, title, notes, priority, to_char(due_date, 'YYYY-MM-DD') AS due_date, is_done, " \
+    "id, title, notes, priority, @DATE_TEXT(due_date) AS due_date, is_done, " \
     SQL_TS("completed_at") " AS completed_at, " SQL_TS("created_at") " AS created_at, "  \
     SQL_TS("updated_at") " AS updated_at"
 
@@ -35,7 +35,7 @@ typedef struct {
     bool is_done;
 } todo_input_t;
 
-static cJSON *todo_to_json(const PGresult *r, int row) {
+static cJSON *todo_to_json(const db_result_t *r, int row) {
     cJSON *o = cJSON_CreateObject();
     cJSON_AddNumberToObject(o, "id", (double)db_int(r, row, "id"));
     cJSON_AddStringToObject(o, "title", db_str(r, row, "title"));
@@ -163,25 +163,25 @@ void h_todos_list(ctx_t *ctx) {
     snprintf(off, sizeof off, "%d", offset);
     const char *params[] = {owner, pattern, lim, off};
 
-    char *where = xasprintf("owner_id = $1 AND (%s) AND (title ILIKE $2 OR notes ILIKE $2)", cond);
+    char *where = xasprintf("owner_id = $1 AND (%s) AND (title @ILIKE($2) OR notes @ILIKE($2))", cond);
     char *count_sql = xasprintf("SELECT count(*) AS n FROM todos WHERE %s", where);
     char *list_sql = xasprintf("SELECT " TODO_COLUMNS " FROM todos WHERE %s " TODO_ORDER " LIMIT $3 OFFSET $4", where);
 
-    PGresult *count = db_query(ctx->db, count_sql, 2, params);
-    PGresult *rows = count ? db_query(ctx->db, list_sql, 4, params) : NULL;
+    db_result_t *count = db_query(ctx->db, count_sql, 2, params);
+    db_result_t *rows = count ? db_query(ctx->db, list_sql, 4, params) : NULL;
     if (count && rows) {
         cJSON *o = cJSON_CreateObject();
         cJSON_AddNumberToObject(o, "count", (double)db_int(count, 0, "n"));
         cJSON_AddNumberToObject(o, "limit", limit);
         cJSON_AddNumberToObject(o, "offset", offset);
         cJSON *results = cJSON_AddArrayToObject(o, "results");
-        for (int i = 0; i < PQntuples(rows); i++) cJSON_AddItemToArray(results, todo_to_json(rows, i));
+        for (int i = 0; i < db_rows(rows); i++) cJSON_AddItemToArray(results, todo_to_json(rows, i));
         respond_json(ctx, 200, o);
     } else {
         respond_server_error(ctx);
     }
-    if (count) PQclear(count);
-    if (rows) PQclear(rows);
+    if (count) db_result_free(count);
+    if (rows) db_result_free(rows);
     free(where);
     free(count_sql);
     free(list_sql);
@@ -204,9 +204,9 @@ void h_todos_create(ctx_t *ctx) {
     const plan_t *plan = plan_get(ctx->user.plan);
 
     /* Lock the user row so concurrent creates can't exceed the plan limit. */
-    PGresult *count = NULL;
+    db_result_t *count = NULL;
     bool ok = db_begin(ctx->db) &&
-              db_exec(ctx->db, "SELECT 1 FROM users WHERE id = $1 FOR UPDATE", 1, lock_params) &&
+              db_exec(ctx->db, "SELECT 1 FROM users WHERE id = $1 @FOR_UPDATE", 1, lock_params) &&
               (count = db_query(ctx->db, "SELECT count(*) AS n FROM todos WHERE owner_id = $1", 1, lock_params));
     if (!ok) {
         respond_server_error(ctx);
@@ -218,22 +218,22 @@ void h_todos_create(ctx_t *ctx) {
     } else {
         char prio[4];
         snprintf(prio, sizeof prio, "%d", in.priority);
-        const char *params[] = {owner, in.title, in.notes, prio, in.due_date, in.is_done ? "t" : "f"};
-        PGresult *r = db_query(ctx->db,
+        const char *params[] = {owner, in.title, in.notes, prio, in.due_date, in.is_done ? "1" : "0"};
+        db_result_t *r = db_query(ctx->db,
                                "INSERT INTO todos(owner_id, title, notes, priority, due_date, is_done, completed_at) "
-                               "VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $6::boolean THEN now() END) "
+                               "VALUES ($1, $2, $3, $4, @DATE($5), @BOOL($6), CASE WHEN @BOOL($6) THEN @NOW END) "
                                "RETURNING " TODO_COLUMNS,
                                6, params);
         if (r && db_commit(ctx->db)) respond_json(ctx, 201, todo_to_json(r, 0));
         else respond_server_error(ctx);
-        if (r) PQclear(r);
+        if (r) db_result_free(r);
     }
-    if (count) PQclear(count);
-    if (PQtransactionStatus(ctx->db) != PQTRANS_IDLE) db_rollback(ctx->db);
+    if (count) db_result_free(count);
+    if (db_in_transaction(ctx->db)) db_rollback(ctx->db);
     cJSON_Delete(body);
 }
 
-static PGresult *fetch_todo(ctx_t *ctx, const char *id) {
+static db_result_t *fetch_todo(ctx_t *ctx, const char *id) {
     char owner[24];
     owner_str(ctx, owner);
     const char *params[] = {id, owner};
@@ -244,11 +244,11 @@ static PGresult *fetch_todo(ctx_t *ctx, const char *id) {
 void h_todos_get(ctx_t *ctx) {
     char id[24];
     if (!path_id(ctx, "id", id)) return;
-    PGresult *r = fetch_todo(ctx, id);
+    db_result_t *r = fetch_todo(ctx, id);
     if (!r) respond_server_error(ctx);
-    else if (PQntuples(r) == 0) respond_not_found(ctx);
+    else if (db_rows(r) == 0) respond_not_found(ctx);
     else respond_json(ctx, 200, todo_to_json(r, 0));
-    if (r) PQclear(r);
+    if (r) db_result_free(r);
 }
 
 /* PATCH /todos/:id — only the fields sent are changed. */
@@ -258,15 +258,15 @@ void h_todos_update(ctx_t *ctx) {
     cJSON *body = read_json_body(ctx, WRITABLE_FIELDS);
     if (!body) return;
 
-    PGresult *cur = fetch_todo(ctx, id);
+    db_result_t *cur = fetch_todo(ctx, id);
     if (!cur) {
         respond_server_error(ctx);
         cJSON_Delete(body);
         return;
     }
-    if (PQntuples(cur) == 0) {
+    if (db_rows(cur) == 0) {
         respond_not_found(ctx);
-        PQclear(cur);
+        db_result_free(cur);
         cJSON_Delete(body);
         return;
     }
@@ -282,20 +282,20 @@ void h_todos_update(ctx_t *ctx) {
         char owner[24], prio[4];
         owner_str(ctx, owner);
         snprintf(prio, sizeof prio, "%d", in.priority);
-        const char *params[] = {id, owner, in.title, in.notes, prio, in.due_date, in.is_done ? "t" : "f"};
-        PGresult *r = db_query(ctx->db,
+        const char *params[] = {id, owner, in.title, in.notes, prio, in.due_date, in.is_done ? "1" : "0"};
+        db_result_t *r = db_query(ctx->db,
                                "UPDATE todos SET title = $3, notes = $4, priority = $5, due_date = $6, "
-                               "  completed_at = CASE WHEN $7::boolean = is_done THEN completed_at "
-                               "                      WHEN $7::boolean THEN now() END, "
-                               "  is_done = $7, updated_at = now() "
+                               "  completed_at = CASE WHEN @BOOL($7) = is_done THEN completed_at "
+                               "                      WHEN @BOOL($7) THEN @NOW END, "
+                               "  is_done = @BOOL($7), updated_at = @NOW "
                                "WHERE id = $1 AND owner_id = $2 RETURNING " TODO_COLUMNS,
                                7, params);
         if (!r) respond_server_error(ctx);
-        else if (PQntuples(r) == 0) respond_not_found(ctx);
+        else if (db_rows(r) == 0) respond_not_found(ctx);
         else respond_json(ctx, 200, todo_to_json(r, 0));
-        if (r) PQclear(r);
+        if (r) db_result_free(r);
     }
-    PQclear(cur);
+    db_result_free(cur);
     cJSON_Delete(body);
 }
 
@@ -305,13 +305,13 @@ void h_todos_delete(ctx_t *ctx) {
     if (!path_id(ctx, "id", id)) return;
     owner_str(ctx, owner);
     const char *params[] = {id, owner};
-    PGresult *r = db_query(ctx->db, "DELETE FROM todos WHERE id = $1 AND owner_id = $2", 2, params);
+    db_result_t *r = db_query(ctx->db, "DELETE FROM todos WHERE id = $1 AND owner_id = $2", 2, params);
     if (!r) {
         respond_server_error(ctx);
         return;
     }
-    bool deleted = strcmp(PQcmdTuples(r), "1") == 0;
-    PQclear(r);
+    bool deleted = db_affected(r) == 1;
+    db_result_free(r);
     if (deleted) respond_no_content(ctx);
     else respond_not_found(ctx);
 }
@@ -321,13 +321,13 @@ void h_todos_clear_completed(ctx_t *ctx) {
     char owner[24];
     owner_str(ctx, owner);
     const char *params[] = {owner};
-    PGresult *r = db_query(ctx->db, "DELETE FROM todos WHERE owner_id = $1 AND is_done", 1, params);
+    db_result_t *r = db_query(ctx->db, "DELETE FROM todos WHERE owner_id = $1 AND is_done", 1, params);
     if (!r) {
         respond_server_error(ctx);
         return;
     }
     cJSON *o = cJSON_CreateObject();
-    cJSON_AddNumberToObject(o, "deleted", (double)strtoll(PQcmdTuples(r), NULL, 10));
-    PQclear(r);
+    cJSON_AddNumberToObject(o, "deleted", (double)db_affected(r));
+    db_result_free(r);
     respond_json(ctx, 200, o);
 }
