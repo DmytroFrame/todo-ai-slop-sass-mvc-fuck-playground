@@ -21,3 +21,4 @@ frontend/test-results/
 frontend/playwright-report/
 frontend/src/api/schema.d.ts
 deploy/backend.env
+loadtest/results/

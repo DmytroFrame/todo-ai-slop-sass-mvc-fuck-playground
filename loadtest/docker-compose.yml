@@ -1,0 +1,71 @@
+# Load-test stack, driven by loadtest/run.py (not meant for `up` by hand).
+# The backend under test gets 2 CPUs and 1 GiB, PostgreSQL 2 CPUs and 2 GiB.
+# Images come from the root docker-compose.yml (`docker compose build`).
+
+name: taskly-load
+
+services:
+  postgres:
+    image: postgres:19
+    environment:
+      POSTGRES_DB: taskly
+      POSTGRES_USER: taskly
+      POSTGRES_PASSWORD: taskly
+    command: >
+      postgres
+      -c shared_preload_libraries=pg_stat_statements
+      -c pg_stat_statements.track=all
+      -c track_io_timing=on
+      -c max_connections=200
+      -c shared_buffers=512MB
+    cpus: 2
+    mem_limit: 2g
+    shm_size: 256m
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U taskly -d taskly"]
+      interval: 2s
+      retries: 20
+
+  mailpit:
+    image: axllent/mailpit:v1.34.0
+    environment:
+      MP_MAX_MESSAGES: 20000
+      MP_SMTP_AUTH_ACCEPT_ANY: 1
+      MP_SMTP_AUTH_ALLOW_INSECURE: 1
+    ports: ["18025:8025"]
+
+  api:
+    image: ${API_IMAGE:-py-shit-api-rust}
+    command: ${API_COMMAND:-taskly-api serve}
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+      JWT_SECRET: load-test-secret-0123456789-abcdefghijklmnop
+      ACCESS_TOKEN_TTL: "60"          # exercise refresh
+      COOKIE_SECURE: "0"
+      APP_URL: http://localhost:3000
+      EMAIL_BACKEND: smtp
+      SMTP_URL: smtp://mailpit:1025
+      SMTP_TLS: "0"
+      EMAIL_FROM: noreply@load.test
+      TRUST_PROXY: "1"                # each virtual user has its own X-Forwarded-For
+      AUTH_RATE_LIMIT: "600"
+      SERVER_TIMING: "1"
+      LOG_LEVEL: warn
+      HASH_CONCURRENCY: "4"
+      WORKERS: ${WORKERS:-16}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-16}
+      PROCESSES: ${PROCESSES:-1}
+    cpus: 2
+    mem_limit: 1g
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }
+    volumes:
+      - sqlite:/data
+    ports: ["18080:8080"]
+    depends_on: [mailpit]
+
+volumes:
+  pgdata:
+  sqlite:
