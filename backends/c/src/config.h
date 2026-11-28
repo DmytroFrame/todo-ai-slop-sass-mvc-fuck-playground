@@ -9,10 +9,11 @@ typedef struct {
     bool debug;
     char *host;
     int port;
-    int workers;
+    int workers;                /* handler threads (the event loop is one more) */
     int db_pool_size;           /* DB_POOL_SIZE, defaults to WORKERS */
     int max_body_bytes;
     int idle_timeout_sec;
+    int max_connections;        /* MAX_CONNECTIONS: open connections; more get 503 */
     bool trust_proxy;           /* use X-Forwarded-For for client IP */
     char *cors_allow_origin;    /* NULL disables CORS headers */
 

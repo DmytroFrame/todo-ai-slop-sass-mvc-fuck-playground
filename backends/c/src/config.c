@@ -51,6 +51,7 @@ bool config_load(void) {
     ok &= env_int("DB_POOL_SIZE", c->workers, 1, 1024, &c->db_pool_size);
     ok &= env_int("MAX_BODY_BYTES", 1024 * 1024, 1024, 64 * 1024 * 1024, &c->max_body_bytes);
     ok &= env_int("IDLE_TIMEOUT", 10, 1, 3600, &c->idle_timeout_sec);
+    ok &= env_int("MAX_CONNECTIONS", 65536, 1, 1 << 20, &c->max_connections);
     c->trust_proxy = env_bool("TRUST_PROXY", false);
     c->cors_allow_origin = env_dup("CORS_ALLOW_ORIGIN", NULL);
 

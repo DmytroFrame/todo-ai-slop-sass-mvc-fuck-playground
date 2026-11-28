@@ -524,14 +524,17 @@ static void apply_cors(ctx_t *ctx) {
     http_response_add_header(ctx->res, "Access-Control-Max-Age", "600");
 }
 
-/* Server-Timing: where this request spent its time (Chrome DevTools and k6 read it). */
+/* Server-Timing: where this request spent its time (Chrome DevTools and k6 read it).
+ * queue: the complete request waited this long for a worker (not part of total). */
 static void add_server_timing(ctx_t *ctx, double started) {
     double total = now_monotonic_ms() - started;
     double app = total - g_timing.db_ms - g_timing.pool_ms - g_timing.hash_ms;
-    char value[256];
+    char value[320];
     snprintf(value, sizeof value,
-             "db;dur=%.3f;desc=\"%d queries\", pool;dur=%.3f, hash;dur=%.3f, app;dur=%.3f, total;dur=%.3f",
-             g_timing.db_ms, g_timing.db_queries, g_timing.pool_ms, g_timing.hash_ms, app < 0 ? 0 : app, total);
+             "db;dur=%.3f;desc=\"%d queries\", pool;dur=%.3f, hash;dur=%.3f, app;dur=%.3f, total;dur=%.3f, "
+             "queue;dur=%.3f",
+             g_timing.db_ms, g_timing.db_queries, g_timing.pool_ms, g_timing.hash_ms, app < 0 ? 0 : app, total,
+             ctx->req->queue_ms);
     http_response_add_header(ctx->res, "Server-Timing", value);
 }
 

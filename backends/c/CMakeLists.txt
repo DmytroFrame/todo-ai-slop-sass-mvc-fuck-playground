@@ -69,6 +69,7 @@ add_library(taskly_core STATIC
   src/jwt.c
   src/mailer.c
   src/plans.c
+  src/poller.c
   src/ratelimit.c
   src/server.c
   src/util.c

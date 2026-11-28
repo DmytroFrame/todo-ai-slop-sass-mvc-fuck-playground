@@ -1,14 +1,26 @@
 /*
- * Unit tests for the pure parts of the server (no network, no database).
+ * Unit tests: the pure parts (parser, crypto, validation), the poller, and the
+ * HTTP server core over loopback with a stub handler (no database).
  */
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
 
+#include "config.h"
 #include "crypto.h"
 #include "http.h"
 #include "jwt.h"
+#include "poller.h"
 #include "ratelimit.h"
+#include "server.h"
 #include "util.h"
 #include "validate.h"
 
@@ -238,7 +250,237 @@ static void test_ratelimit(void) {
     CHECK(ratelimit_allow("test|1.2.3.4", 3, 180, &retry));  /* next window */
 }
 
+static void test_poller(void) {
+    poller_t *p = poller_create();
+    CHECK(p != NULL);
+    int a[2], b[2];
+    CHECK(pipe(a) == 0 && pipe(b) == 0);
+    int tag_a = 0, tag_b = 0;
+    void *ready[8];
+    CHECK(poller_add(p, a[0], &tag_a, true));
+    CHECK(poller_add(p, b[0], &tag_b, false));
+    CHECK(poller_wait(p, ready, 8, 0) == 0);
+
+    CHECK(write(a[1], "x", 1) == 1);
+    CHECK(poller_wait(p, ready, 8, 1000) == 1 && ready[0] == &tag_a);
+    CHECK(poller_wait(p, ready, 8, 0) == 0);  /* one-shot: silent until re-armed */
+    CHECK(poller_rearm(p, a[0], &tag_a));
+    CHECK(poller_wait(p, ready, 8, 1000) == 1 && ready[0] == &tag_a);
+
+    CHECK(write(b[1], "y", 1) == 1);          /* level-triggered: reported while readable */
+    CHECK(poller_wait(p, ready, 8, 1000) == 1 && ready[0] == &tag_b);
+    CHECK(poller_wait(p, ready, 8, 1000) == 1 && ready[0] == &tag_b);
+    for (int i = 0; i < 2; i++) {
+        close(a[i]);
+        close(b[i]);
+    }
+    poller_free(p);
+}
+
+/* ---- server over loopback ---- */
+
+static int server_port;
+static int server_rc = -1;
+
+/* Echoes "METHOD PATH BODYLEN"; /slow takes 300 ms. */
+static void stub_handler(http_request_t *req, http_response_t *res) {
+    if (strcmp(req->path, "/slow") == 0) nanosleep(&(struct timespec){.tv_nsec = 300000000L}, NULL);
+    http_response_set_body(res, 200, "text/plain", xasprintf("%s %s %zu", req->method, req->path, req->body_len));
+}
+
+static void *server_thread(void *arg) {
+    (void)arg;
+    server_rc = server_run("127.0.0.1", server_port, 2, stub_handler);
+    return NULL;
+}
+
+static void sleep_ms(long ms) {
+    nanosleep(&(struct timespec){.tv_sec = ms / 1000, .tv_nsec = (ms % 1000) * 1000000L}, NULL);
+}
+
+static int free_port(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t len = sizeof sa;
+    bind(fd, (struct sockaddr *)&sa, sizeof sa);
+    getsockname(fd, (struct sockaddr *)&sa, &len);
+    close(fd);
+    return ntohs(sa.sin_port);
+}
+
+static int dial(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons((uint16_t)server_port),
+                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    if (connect(fd, (struct sockaddr *)&sa, sizeof sa) != 0) {
+        close(fd);
+        return -1;
+    }
+    struct timeval tv = {.tv_sec = 3};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    return fd;
+}
+
+static void say(int fd, const char *s) {
+    CHECK(send(fd, s, strlen(s), 0) == (ssize_t)strlen(s));
+}
+
+/* Read one response (head + Content-Length body); caller frees. NULL on EOF/timeout. */
+static char *read_response(int fd) {
+    buf_t b;
+    buf_init(&b);
+    char chunk[4096];
+    for (;;) {
+        char *end = strstr(b.data, "\r\n\r\n");
+        if (end) {
+            const char *cl = strstr(b.data, "Content-Length: ");
+            size_t need = (size_t)(end - b.data) + 4 + (cl && cl < end ? strtoul(cl + 16, NULL, 10) : 0);
+            if (b.len >= need) return buf_take(&b);
+        }
+        ssize_t n = recv(fd, chunk, 1, 0); /* byte by byte: never consume the next response */
+        if (n <= 0) break;
+        buf_append(&b, chunk, (size_t)n);
+    }
+    buf_free(&b);
+    return NULL;
+}
+
+/* Read until the server closes; caller frees. */
+static char *read_all(int fd) {
+    buf_t b;
+    buf_init(&b);
+    char chunk[4096];
+    ssize_t n;
+    while ((n = recv(fd, chunk, sizeof chunk, 0)) > 0) buf_append(&b, chunk, (size_t)n);
+    return buf_take(&b);
+}
+
+static char *exchange(const char *raw) {
+    int fd = dial();
+    say(fd, raw);
+    char *resp = read_all(fd);
+    close(fd);
+    return resp;
+}
+
+static bool status_is(const char *resp, const char *status) {
+    return resp && strncmp(resp, "HTTP/1.1 ", 9) == 0 && strncmp(resp + 9, status, 3) == 0;
+}
+
+static void test_server(void) {
+    enum { IDLE = 40, MAX_CONNS = 50 };
+    g_config.max_body_bytes = 1024;
+    g_config.idle_timeout_sec = 1;
+    g_config.max_connections = MAX_CONNS;
+    g_config.db_pool_size = 1;
+    server_port = free_port();
+    pthread_t thread;
+    pthread_create(&thread, NULL, server_thread, NULL);
+    int probe = -1;
+    for (int i = 0; i < 200 && probe < 0; i++) {
+        probe = dial();
+        if (probe < 0) sleep_ms(10);
+    }
+    CHECK(probe >= 0);
+    close(probe);
+    sleep_ms(50);
+
+    /* Far more idle keep-alive connections than workers, all served, twice each. */
+    int fds[IDLE];
+    for (int i = 0; i < IDLE; i++) CHECK((fds[i] = dial()) >= 0);
+    for (int round = 0; round < 2; round++) {
+        for (int i = IDLE - 1; i >= 0; i--) {
+            char req[64], want[64];
+            snprintf(req, sizeof req, "GET /%d HTTP/1.1\r\nHost: x\r\n\r\n", i);
+            snprintf(want, sizeof want, "GET /%d 0", i);
+            say(fds[i], req);
+            char *resp = read_response(fds[i]);
+            CHECK(status_is(resp, "200") && strstr(resp, want) && strstr(resp, "Connection: keep-alive"));
+            free(resp);
+        }
+    }
+
+    /* MAX_CONNECTIONS: the connection over the limit gets 503 and is closed. */
+    int extra[MAX_CONNS - IDLE];
+    for (int i = 0; i < MAX_CONNS - IDLE; i++) CHECK((extra[i] = dial()) >= 0);
+    sleep_ms(50);
+    int over = dial();
+    char *busy = read_all(over);
+    CHECK(status_is(busy, "503"));
+    free(busy);
+    close(over);
+    for (int i = 0; i < MAX_CONNS - IDLE; i++) close(extra[i]);
+    for (int i = 0; i < IDLE; i++) close(fds[i]);
+    sleep_ms(100);
+
+    /* Pipelining: in order; HEAD without a body; Connection: close ends it. */
+    char *resp = exchange("GET /a HTTP/1.1\r\nHost: x\r\n\r\n"
+                          "POST /b HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc"
+                          "HEAD /c HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+                          "GET /never HTTP/1.1\r\nHost: x\r\n\r\n");
+    const char *a = strstr(resp, "GET /a 0"), *b = strstr(resp, "POST /b 3");
+    CHECK(a && b && a < b);
+    CHECK(!strstr(resp, "HEAD /c") && !strstr(resp, "/never"));
+    CHECK(strstr(resp, "Connection: close") && resp[strlen(resp) - 1] == '\n');
+    free(resp);
+
+    /* A body that arrives in pieces. */
+    int fd = dial();
+    say(fd, "POST /split HTTP/1.1\r\nHost: x\r\nContent-");
+    sleep_ms(30);
+    say(fd, "Length: 5\r\n\r\nab");
+    sleep_ms(30);
+    say(fd, "cde");
+    resp = read_response(fd);
+    CHECK(status_is(resp, "200") && strstr(resp, "POST /split 5"));
+    free(resp);
+    close(fd);
+
+    /* Errors are answered, then the connection is closed (after draining). */
+    resp = exchange("GARBAGE\r\n\r\n");
+    CHECK(status_is(resp, "400"));
+    free(resp);
+    resp = exchange("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n");
+    CHECK(status_is(resp, "501"));
+    free(resp);
+    resp = exchange("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 99999\r\n\r\n");
+    CHECK(status_is(resp, "413"));
+    free(resp);
+    buf_t big;
+    buf_init(&big);
+    buf_append_str(&big, "GET / HTTP/1.1\r\nHost: x\r\nX: ");
+    for (int i = 0; i < 20000; i++) buf_append(&big, "a", 1);
+    buf_append_str(&big, "\r\n\r\n");
+    resp = exchange(big.data);
+    CHECK(status_is(resp, "431"));
+    free(resp);
+    buf_free(&big);
+
+    /* Idle keep-alive connections are closed after IDLE_TIMEOUT. */
+    fd = dial();
+    double started = now_monotonic_ms();
+    char c;
+    CHECK(recv(fd, &c, 1, 0) == 0);
+    double waited = now_monotonic_ms() - started;
+    CHECK(waited > 800 && waited < 2500);
+    close(fd);
+
+    /* SIGTERM: the in-flight request completes (with Connection: close), then exit 0. */
+    fd = dial();
+    say(fd, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n");
+    sleep_ms(100);
+    kill(getpid(), SIGTERM);
+    resp = read_response(fd);
+    CHECK(status_is(resp, "200") && strstr(resp, "GET /slow 0") && strstr(resp, "Connection: close"));
+    free(resp);
+    close(fd);
+    pthread_join(thread, NULL);
+    CHECK(server_rc == 0);
+    CHECK(dial() < 0);
+}
+
 int main(void) {
+    setenv("LOG_LEVEL", "warn", 1);
     test_http_parser();
     test_response_head();
     test_base64();
@@ -247,6 +489,8 @@ int main(void) {
     test_jwt();
     test_validation();
     test_ratelimit();
+    test_poller();
+    test_server();
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
