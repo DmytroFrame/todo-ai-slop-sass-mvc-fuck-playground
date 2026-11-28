@@ -108,6 +108,17 @@ services:
     build: { context: ., dockerfile: backends/typescript/Dockerfile }
     ports: ["8084:8080"]
 
+  api-bun-express:
+    <<: *backend
+    build: { context: ., dockerfile: backends/typescript/Dockerfile }
+    command: ["bin/taskly-api-bun-express", "serve"]
+    ports: ["8085:8080"]
+
+  api-node-express:
+    <<: *backend
+    build: { context: ., dockerfile: backends/typescript/Dockerfile.node }
+    ports: ["8086:8080"]
+
   ui:
     build: { context: ., dockerfile: frontend/Dockerfile }
     environment:

@@ -43,6 +43,9 @@ BACKENDS = {
     "django": {"image": "py-shit-api-django", "cli": "bin/taskly-api", "env": {"PROCESSES": "2", "WORKERS": "8"}},
     # One event loop per process: two processes on one port, 8 connections each.
     "bun": {"image": "py-shit-api-bun", "cli": "bin/taskly-api", "env": {"PROCESSES": "2", "WORKERS": "8"}},
+    # The same TypeScript code on Express: Bun (node:http compat, node:cluster) and Node (reusePort).
+    "bun-express": {"image": "py-shit-api-bun", "cli": "bin/taskly-api-bun-express", "env": {"PROCESSES": "2", "WORKERS": "8"}},
+    "node-express": {"image": "py-shit-api-node-express", "cli": "bin/taskly-api-node-express", "env": {"PROCESSES": "2", "WORKERS": "8"}},
 }
 # postgres: the primary directly (the first run's topology); cluster: PgBouncer with
 # writes to the primary and reads from three replicas; sqlite: a file in the container.
