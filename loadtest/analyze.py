@@ -11,7 +11,9 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 
-ORDER = ["c-postgres", "rust-postgres", "django-postgres", "c-sqlite", "rust-sqlite", "django-sqlite"]
+ENGINE_ORDER = ["postgres", "cluster", "sqlite"]
+BACKEND_ORDER = ["c", "rust", "django", "bun"]
+ORDER = [f"{b}-{e}" for e in ENGINE_ORDER for b in BACKEND_ORDER]
 PARTS = ["db", "pool", "hash", "app", "outside"]
 EXTRA = ["sql", "total", "queries"]
 
@@ -27,17 +29,27 @@ def load_config(path):
         except json.JSONDecodeError:
             continue
         mem = d.get("MemUsage", "0B").split("/")[0].strip()
-        stats["api" if "api" in d["Name"] else "postgres"].append(
+        stats[service(d["Name"])].append(
             (float(t), float(d["CPUPerc"].rstrip("%") or 0), to_mib(mem), int(d.get("PIDs") or 0)))
-    waits = []
-    if (path / "pg_waits.tsv").exists():
-        for line in (path / "pg_waits.tsv").read_text().splitlines():
+    waits = defaultdict(list)  # node → [(t, type, event, state, count)]
+    for f in sorted(path.glob("pg_waits*.tsv")):
+        node = f.stem.removeprefix("pg_waits_") if f.stem != "pg_waits" else "db"
+        for line in f.read_text().splitlines():
             fields = line.split("\t", 1)[1].split("|")
             if len(fields) == 5 and fields[4].isdigit():
-                waits.append((float(fields[0]), fields[1], fields[2], fields[3], int(fields[4])))
-    statements = json.loads((path / "pg_statements.json").read_text() or "[]") if (path / "pg_statements.json").exists() else []
+                waits[node].append((float(fields[0]), fields[1], fields[2], fields[3], int(fields[4])))
+    statements = {}  # node → pg_stat_statements rows
+    for f in sorted(path.glob("pg_statements*.json")):
+        node = f.stem.removeprefix("pg_statements_") if f.stem != "pg_statements" else "db"
+        statements[node] = json.loads(f.read_text() or "[]") or []
     log = (path / "k6.log").read_text() if (path / "k6.log").exists() else ""
-    return {"meta": meta, "k6": k6, "stats": stats, "waits": waits, "statements": statements or [], "log": log}
+    return {"meta": meta, "k6": k6, "stats": stats, "waits": waits, "statements": statements, "log": log}
+
+
+def service(container):
+    """taskly-load-db-replica-1-1 → db-replica-1; the first run's `postgres` was the primary."""
+    name = re.sub(r"^taskly-load-|-\d+$", "", container)
+    return "db" if name == "postgres" else name
 
 
 def to_mib(text):
@@ -75,6 +87,11 @@ def resources(cfg, scenario):
         if sel:
             out[who] = {"cpu_avg": statistics.mean(r[1] for r in sel), "cpu_max": max(r[1] for r in sel),
                         "mem_max": max(r[2] for r in sel), "pids_max": max(r[3] for r in sel)}
+    # All PostgreSQL nodes together (the primary alone without replicas).
+    nodes = [v for k, v in out.items() if k == "db" or k.startswith("db-replica")]
+    if nodes:
+        out["postgres"] = {"cpu_avg": sum(v["cpu_avg"] for v in nodes), "cpu_max": sum(v["cpu_max"] for v in nodes),
+                           "mem_max": sum(v["mem_max"] for v in nodes), "pids_max": 0}
     return out
 
 
@@ -134,7 +151,7 @@ def main():
             api, pg = r["res"].get("api", {}), r["res"].get("postgres", {})
             rows.append([n, int(sc[1:]), fmt(r["rps"], 0), fmt(r["p50"]), fmt(r["p95"]), fmt(r["p99"]),
                          fmt(r["failed"] * 100, 2), fmt(api.get("cpu_avg"), 0), fmt(api.get("mem_max"), 0),
-                         fmt(pg.get("cpu_avg"), 0) if "postgres" in n else "–", "✅" if ok else "❌"])
+                         fmt(pg.get("cpu_avg"), 0) if not n.endswith("sqlite") else "–", "✅" if ok else "❌"])
         summary[n]["capacity"] = capacity
     md.append(table(["config", "users", "req/s", "p50 ms", "p95 ms", "p99 ms", "failed %", "API CPU %", "API mem MiB",
                      "PG CPU %", "SLO"], rows))
@@ -166,7 +183,7 @@ def main():
             api, pg = r["res"].get("api", {}), r["res"].get("postgres", {})
             cpu = api.get("cpu_avg")
             per_k = cpu / 100 * 1000 / r["rps"] if cpu and r["rps"] else None
-            pg_k = pg.get("cpu_avg") / 100 * 1000 / r["rps"] if pg.get("cpu_avg") and r["rps"] and "postgres" in n else None
+            pg_k = pg.get("cpu_avg") / 100 * 1000 / r["rps"] if pg.get("cpu_avg") and r["rps"] and not n.endswith("sqlite") else None
             rows.append([n, sc, fmt(r["rps"], 0), fmt(cpu, 0), fmt(per_k, 2), fmt(pg_k, 2), fmt(api.get("mem_max"), 0),
                          api.get("pids_max", "–")])
     md.append(table(["config", "scenario", "req/s", "API CPU %", "API CPU-s / 1000 req", "PG CPU-s / 1000 req",
@@ -219,21 +236,32 @@ def main():
         cfg = configs[n]
         if not cfg["statements"]:
             continue
-        md.append(f"\n## PostgreSQL: {n} — top statements by total time\n")
-        total = sum(s["total_exec_time"] for s in cfg["statements"]) or 1
+        nodes = sorted(cfg["statements"])
+        if len(nodes) > 1:
+            md.append(f"\n## PostgreSQL: {n} — work per node (pg_stat_statements, top 40 per node)\n")
+            rows = []
+            for node in nodes:
+                st = cfg["statements"][node]
+                res = resources(cfg, "max").get(node, {})
+                rows.append([node, sum(x["calls"] for x in st), fmt(sum(x["total_exec_time"] for x in st) / 1000, 1),
+                             fmt(sum((x.get("wal_bytes") or 0) for x in st) / 2**20, 1), fmt(res.get("cpu_avg"), 0)])
+            md.append(table(["node", "calls", "exec s", "WAL MiB", "CPU % at max"], rows))
+        primary = cfg["statements"].get("db", [])
+        md.append(f"\n## PostgreSQL: {n} — top statements by total time (primary)\n")
+        total = sum(s["total_exec_time"] for s in primary) or 1
         rows = [[f"`{s['query'][:110].replace('|', '/')}`", s["calls"], fmt(s["total_exec_time"] / 1000, 1),
                  fmt(s["total_exec_time"] / total * 100, 1), fmt(s["mean_exec_time"], 3), fmt(s["max_exec_time"], 1),
                  fmt(100 * s["shared_blks_hit"] / max(1, s["shared_blks_hit"] + s["shared_blks_read"]), 1)]
-                for s in cfg["statements"][:12]]
+                for s in primary[:12]]
         md.append(table(["query", "calls", "total s", "% of top-40", "mean ms", "max ms", "cache hit %"], rows))
-        if cfg["waits"]:
+        for node, waits in sorted(cfg["waits"].items()):
             agg = defaultdict(int)
-            samples = len({w[0] for w in cfg["waits"]}) or 1
-            for _, typ, ev, state, cnt in cfg["waits"]:
+            samples = len({w[0] for w in waits}) or 1
+            for _, typ, ev, state, cnt in waits:
                 agg[(typ, ev, state)] += cnt
-            md.append(f"\nActive backends by wait event (mean over {samples} samples, all scenarios):\n")
+            md.append(f"\nActive backends on {node} by wait event (mean over {samples} samples, all scenarios):\n")
             md.append(table(["wait type", "event", "state", "avg active"],
-                            [[t, e, s, fmt(c / samples, 2)] for (t, e, s), c in sorted(agg.items(), key=lambda x: -x[1])[:10]]))
+                            [[t, e, s, fmt(c / samples, 2)] for (t, e, s), c in sorted(agg.items(), key=lambda x: -x[1])[:8]]))
 
     # ------------------------------------------------ errors
     md.append("\n## Unexpected responses (first lines of the k6 log)\n")

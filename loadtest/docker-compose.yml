@@ -1,32 +1,81 @@
 # Load-test stack, driven by loadtest/run.py (not meant for `up` by hand).
-# The backend under test gets 2 CPUs and 1 GiB, PostgreSQL 2 CPUs and 2 GiB.
+# The backend under test gets 2 CPUs and 1 GiB. PostgreSQL: a primary (2 CPUs, 2 GiB)
+# and three streaming replicas (1 CPU, 1 GiB each) behind PgBouncer (1 CPU) — the
+# topology of the root docker-compose.yml, with pg_stat_statements on every node.
 # Images come from the root docker-compose.yml (`docker compose build`).
 
 name: taskly-load
 
+x-postgres-settings: &postgres-settings
+  [-c, shared_preload_libraries=pg_stat_statements, -c, pg_stat_statements.track=all, -c, track_io_timing=on,
+   -c, max_connections=300, -c, shared_buffers=512MB, -c, timezone=UTC,
+   -c, idle_in_transaction_session_timeout=5s, -c, lock_timeout=2s, -c, statement_timeout=10s,
+   -c, wal_keep_size=1GB, -c, hot_standby_feedback=on]
+
+x-postgres: &postgres
+  image: postgres:19
+  environment:
+    POSTGRES_DB: taskly
+    POSTGRES_USER: taskly
+    POSTGRES_PASSWORD: taskly
+    REPLICATION_PASSWORD: replicator
+  shm_size: 256m
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U taskly -d taskly"]
+    interval: 2s
+    retries: 30
+
+x-replica: &replica
+  <<: *postgres
+  user: postgres
+  entrypoint: ["/deploy/replica-entrypoint.sh"]
+  command: *postgres-settings
+  environment:
+    PRIMARY_HOST: db
+    REPLICATION_PASSWORD: replicator
+  cpus: 1
+  mem_limit: 1g
+  depends_on:
+    db:
+      condition: service_healthy
+
 services:
-  postgres:
-    image: postgres:19
-    environment:
-      POSTGRES_DB: taskly
-      POSTGRES_USER: taskly
-      POSTGRES_PASSWORD: taskly
-    command: >
-      postgres
-      -c shared_preload_libraries=pg_stat_statements
-      -c pg_stat_statements.track=all
-      -c track_io_timing=on
-      -c max_connections=200
-      -c shared_buffers=512MB
+  db:
+    <<: *postgres
+    entrypoint: ["docker-entrypoint.sh", "postgres"]
+    command: *postgres-settings
     cpus: 2
     mem_limit: 2g
-    shm_size: 256m
     volumes:
       - pgdata:/var/lib/postgresql
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U taskly -d taskly"]
-      interval: 2s
-      retries: 20
+      - ../deploy/postgres/primary-init.sh:/docker-entrypoint-initdb.d/10-replication.sh:ro
+
+  db-replica-1:
+    <<: *replica
+    volumes: [pgreplica1:/var/lib/postgresql, ../deploy/postgres:/deploy:ro]
+
+  db-replica-2:
+    <<: *replica
+    volumes: [pgreplica2:/var/lib/postgresql, ../deploy/postgres:/deploy:ro]
+
+  db-replica-3:
+    <<: *replica
+    volumes: [pgreplica3:/var/lib/postgresql, ../deploy/postgres:/deploy:ro]
+
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.26.0-p0
+    cpus: 1
+    mem_limit: 256m
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }
+    volumes:
+      - ../deploy/postgres/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
+      - ../deploy/postgres/userlist.txt:/etc/pgbouncer/userlist.txt:ro
+    depends_on:
+      db: { condition: service_healthy }
+      db-replica-1: { condition: service_healthy }
+      db-replica-2: { condition: service_healthy }
+      db-replica-3: { condition: service_healthy }
 
   mailpit:
     image: axllent/mailpit:v1.34.0
@@ -41,6 +90,8 @@ services:
     command: ${API_COMMAND:-taskly-api serve}
     environment:
       DATABASE_URL: ${DATABASE_URL}
+      DATABASE_READ_URL: ${DATABASE_READ_URL:-}
+      READ_AFTER_WRITE_SECONDS: ${READ_AFTER_WRITE_SECONDS:-2}
       JWT_SECRET: load-test-secret-0123456789-abcdefghijklmnop
       ACCESS_TOKEN_TTL: "60"          # exercise refresh
       COOKIE_SECURE: "0"
@@ -68,4 +119,7 @@ services:
 
 volumes:
   pgdata:
+  pgreplica1:
+  pgreplica2:
+  pgreplica3:
   sqlite:

@@ -2,7 +2,7 @@
 """Run the load test against every backend on PostgreSQL and SQLite.
 
     docker compose build api-c api-rust api-django     # from the repository root
-    python3 loadtest/run.py                            # all 6 configurations
+    python3 loadtest/run.py                            # every backend × postgres, cluster, sqlite
     python3 loadtest/run.py rust:sqlite c:postgres     # some of them
     python3 loadtest/analyze.py loadtest/results/<run>
 
@@ -41,11 +41,20 @@ BACKENDS = {
     },
     "rust": {"image": "py-shit-api-rust", "cli": "taskly-api", "env": {"WORKERS": "2"}},  # tokio threads = CPUs
     "django": {"image": "py-shit-api-django", "cli": "bin/taskly-api", "env": {"PROCESSES": "2", "WORKERS": "8"}},
+    # One event loop per process: two processes on one port, 8 connections each.
+    "bun": {"image": "py-shit-api-bun", "cli": "bin/taskly-api", "env": {"PROCESSES": "2", "WORKERS": "8"}},
 }
+# postgres: the primary directly (the first run's topology); cluster: PgBouncer with
+# writes to the primary and reads from three replicas; sqlite: a file in the container.
 ENGINES = {
-    "postgres": f"postgresql://taskly:taskly@postgres:5432/{PG_DB}",
-    "sqlite": "sqlite:////data/taskly.sqlite3",
+    "postgres": {"DATABASE_URL": f"postgresql://taskly:taskly@db:5432/{PG_DB}"},
+    "cluster": {
+        "DATABASE_URL": f"postgresql://taskly:taskly@pgbouncer:6432/{PG_DB}",
+        "DATABASE_READ_URL": f"postgresql://taskly:taskly@pgbouncer:6432/{PG_DB}_ro",
+    },
+    "sqlite": {"DATABASE_URL": "sqlite:////data/taskly.sqlite3"},
 }
+PG_NODES = ["db", "db-replica-1", "db-replica-2", "db-replica-3"]
 
 WAITS_SQL = (
     "SELECT extract(epoch from now())::float8, coalesce(wait_event_type,'CPU'), coalesce(wait_event,'running'), "
@@ -75,9 +84,9 @@ def sh(cmd, env=None, input=None, check=True, capture=True):
     return res.stdout or ""
 
 
-def psql(sql, db="taskly", input=None):
+def psql(sql, db="taskly", input=None, node="db"):
     # compose interpolates the whole file: give it the variables it expects.
-    cmd = COMPOSE + ["exec", "-T", "postgres", "psql", "-q", "-At", "-v", "ON_ERROR_STOP=1", "-U", "taskly", "-d", db]
+    cmd = COMPOSE + ["exec", "-T", node, "psql", "-q", "-At", "-v", "ON_ERROR_STOP=1", "-U", "taskly", "-d", db]
     if sql:
         cmd += ["-c", sql]
     return sh(cmd, input=input, env=compose_env("rust", "postgres"))
@@ -88,7 +97,8 @@ def compose_env(backend, engine):
     return {
         "API_IMAGE": b["image"],
         "API_COMMAND": f"{b['cli']} serve",
-        "DATABASE_URL": ENGINES[engine],
+        "DATABASE_READ_URL": "",
+        **ENGINES[engine],
         "WORKERS": "16",
         "PROCESSES": "1",
         **b["env"],
@@ -142,7 +152,7 @@ def container(service):
 
 def prepare_database(backend, engine, env, users):
     sh(COMPOSE + ["rm", "-sf", "api"], env=env)
-    if engine == "postgres":
+    if engine != "sqlite":
         psql(f"DROP DATABASE IF EXISTS {PG_DB} WITH (FORCE)")
         psql(f"CREATE DATABASE {PG_DB}")
         psql("CREATE EXTENSION IF NOT EXISTS pg_stat_statements", db=PG_DB)
@@ -153,9 +163,10 @@ def prepare_database(backend, engine, env, users):
     sh(COMPOSE + ["run", "--rm", "--no-deps", "api"] + BACKENDS[backend]["cli"].split() + ["migrate"], env=env)
     log(f"seed {users} users")
     seed = sh([sys.executable, str(HERE / "seed.py"), "--users", str(users)])
-    if engine == "postgres":
+    if engine != "sqlite":
         psql(None, db=PG_DB, input=seed)
         psql("VACUUM ANALYZE", db=PG_DB)
+        wait_for_replicas()
     else:
         script = (
             "import sqlite3,sys; c=sqlite3.connect('/data/taskly.sqlite3'); c.executescript(sys.stdin.read()); "
@@ -167,6 +178,17 @@ def prepare_database(backend, engine, env, users):
             BACKENDS["django"]["image"], "-c", "chmod 666 /data/*"])
 
 
+def wait_for_replicas(timeout=120):
+    """Replicas have replayed everything the primary wrote (seed included)."""
+    target = psql("SELECT pg_current_wal_lsn()").strip()
+    deadline = time.time() + timeout
+    for node in PG_NODES[1:]:
+        while psql(f"SELECT pg_last_wal_replay_lsn() >= '{target}'::pg_lsn", node=node).strip() != "t":
+            if time.time() > deadline:
+                raise SystemExit(f"{node} did not catch up")
+            time.sleep(0.5)
+
+
 def run_config(backend, engine, out, args):
     out.mkdir(parents=True, exist_ok=True)
     env = compose_env(backend, engine)
@@ -175,14 +197,16 @@ def run_config(backend, engine, out, args):
     sh(COMPOSE + ["up", "-d", "--no-deps", "api"], env=env)
     wait_http(f"{BASE_URL}/healthz")
     sh(["curl", "-s", "-X", "DELETE", f"{MAILPIT}/api/v1/messages"], check=False)
-    if engine == "postgres":
-        psql("SELECT pg_stat_statements_reset()", db=PG_DB)
+    pg = engine != "sqlite"
+    if pg:
+        for node in PG_NODES:
+            psql("SELECT pg_stat_statements_reset()", db=PG_DB, node=node)
 
-    samplers = [Sampler(["docker", "stats", "--format", "{{json .}}", container("api"), container("postgres")],
-                        out / "docker_stats.tsv")]
-    if engine == "postgres":
-        cmd = COMPOSE + ["exec", "-T", "postgres", "psql", "-At", "-F", "|", "-U", "taskly", "-d", PG_DB]
-        samplers.append(Sampler(cmd, out / "pg_waits.tsv", input=f"{WAITS_SQL} \\watch 0.5\n"))
+    watched = [container("api"), container("pgbouncer")] + [container(n) for n in PG_NODES]
+    samplers = [Sampler(["docker", "stats", "--format", "{{json .}}", *watched], out / "docker_stats.tsv")]
+    for node in PG_NODES if pg else []:
+        cmd = COMPOSE + ["exec", "-T", node, "psql", "-At", "-F", "|", "-U", "taskly", "-d", PG_DB]
+        samplers.append(Sampler(cmd, out / f"pg_waits_{node}.tsv", input=f"{WAITS_SQL} \\watch 0.5\n"))
     for s in samplers:
         s.start()
 
@@ -211,10 +235,14 @@ def run_config(backend, engine, out, args):
     meta["memory_peak_bytes"] = int(peak) if peak.isdigit() else None
     meta["threads"] = sh(["docker", "exec", container("api"), "sh", "-c",
                           "cat /sys/fs/cgroup/pids.peak 2>/dev/null || echo"], check=False).strip()
-    if engine == "postgres":
+    if pg:
         meta["db_size_bytes"] = int(psql(f"SELECT pg_database_size('{PG_DB}')"))
-        statements = psql(STATEMENTS_SQL, db=PG_DB).strip()
-        (out / "pg_statements.json").write_text(statements or "[]")
+        for node in PG_NODES:
+            statements = psql(STATEMENTS_SQL, db=PG_DB, node=node).strip()
+            (out / f"pg_statements_{node}.json").write_text(statements or "[]")
+        meta["replication_lag"] = psql(
+            "SELECT json_agg(json_build_object('replica', application_name, 'replay_lag_ms', "
+            "extract(epoch from replay_lag) * 1000)) FROM pg_stat_replication").strip()
         meta["pg_counts"] = psql(
             "SELECT json_build_object('users', (SELECT count(*) FROM users), 'todos', (SELECT count(*) FROM todos), "
             "'sessions', (SELECT count(*) FROM sessions))", db=PG_DB).strip()
@@ -238,9 +266,13 @@ def main():
     if not shutil.which("k6"):
         raise SystemExit("k6 is not installed (brew install k6)")
     configs = [tuple(c.split(":")) for c in args.configs] or [(b, e) for e in ENGINES for b in BACKENDS]
+    for backend, engine in configs:
+        if backend not in BACKENDS or engine not in ENGINES:
+            raise SystemExit(f"unknown configuration {backend}:{engine}")
     out = args.out or HERE / "results" / time.strftime("%Y%m%d-%H%M%S")
     log(f"results in {out}")
-    sh(COMPOSE + ["up", "-d", "--wait", "postgres", "mailpit"], env=compose_env("rust", "postgres"))
+    sh(COMPOSE + ["up", "-d", "--wait", *PG_NODES, "mailpit"], env=compose_env("rust", "postgres"))
+    sh(COMPOSE + ["up", "-d", "pgbouncer"], env=compose_env("rust", "postgres"))
     for backend, engine in configs:
         run_config(backend, engine, out / f"{backend}-{engine}", args)
     log("done; analyze with: python3 loadtest/analyze.py " + str(out))
