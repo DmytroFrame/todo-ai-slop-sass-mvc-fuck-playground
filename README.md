@@ -1,7 +1,8 @@
 # Taskly
 
 A task-management SaaS built around **one written standard** and several
-interchangeable implementations of it: backends in C, Rust, Django and Bun, and a SolidJS
+interchangeable implementations of it: backends in C, Rust, Go, Django and TypeScript
+(Bun + Elysia, Bun + Express, Node + Express), and a SolidJS
 web client. Any backend can serve the same database, and the web client works with
 any of them.
 
@@ -18,8 +19,9 @@ spec/                       THE STANDARD — read this first
 backends/
   c/                        C17, own HTTP server, libpq/SQLite, OpenSSL
   rust/                     axum, sqlx (PostgreSQL/SQLite), rustls
+  go/                       Fiber v3 (fasthttp), pgx, modernc SQLite (pure Go)
   django/                   plain Django JSON API (PostgreSQL/SQLite)
-  typescript/               TypeScript: Bun + Elysia (more runtimes/frameworks to come), raw SQL
+  typescript/               one codebase: Bun + Elysia, Bun + Express, Node + Express; raw SQL
 
 frontend/                   SolidJS + TypeScript, types generated from the OpenAPI file
 deploy/backend.env.example  configuration shared by every backend
@@ -47,7 +49,7 @@ Makefile                    build and test everything
 ## Quick start
 
 ```bash
-docker compose up --build          # http://localhost:3000 (UI), :8081 C, :8082 Rust, :8083 Django, :8084 Bun
+docker compose up --build          # http://localhost:3000 (UI), :8081 C, :8082 Rust, :8083 Django, :8084 Bun, :8085 Bun+Express, :8086 Node+Express, :8087 Go
 docker compose exec api-rust taskly-api make-admin you@example.com
 ```
 
@@ -57,7 +59,7 @@ Verification and reset emails are printed in the backend logs
 ## Development
 
 Requirements: CMake and OpenSSL ≥ 3.2 + libpq + libcurl (C), Rust 1.85+ (Rust),
-Python 3.12+ (Django and the test tools), Bun 1.4+, Node 22+ (frontend), PostgreSQL with `psql`.
+Python 3.12+ (Django and the test tools), Go 1.26+, Bun 1.4+, Node 24+, PostgreSQL with `psql`.
 
 ```bash
 make build                                    # everything
@@ -66,7 +68,8 @@ make test PG_URL=postgresql://localhost:5432  # unit, schema parity, conformance
 
 Individual parts have their own READMEs: [`spec`](spec/README.md),
 [`backends/c`](backends/c/README.md), [`backends/rust`](backends/rust/README.md),
-[`backends/django`](backends/django/README.md), [`backends/typescript`](backends/typescript/README.md),
+[`backends/go`](backends/go/README.md), [`backends/django`](backends/django/README.md),
+[`backends/typescript`](backends/typescript/README.md),
 [`frontend`](frontend/README.md), [`loadtest`](loadtest/README.md).
 
 ## Adding a backend in another language

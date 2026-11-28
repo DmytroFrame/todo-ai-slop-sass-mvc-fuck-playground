@@ -6,7 +6,7 @@ Run the conformance suites against one or more backends.
     python3 spec/conformance/run.py django --db sqlite
     python3 spec/conformance/run.py ./path/to/other-backend --protocol
 
-BACKEND is a known name (c, rust, django, bun, bun-express, node-express) or the path of any executable that
+BACKEND is a known name (c, rust, go, django, bun, bun-express, node-express) or the path of any executable that
 implements the CLI from spec/README.md §7 (`migrate`, `serve`, `make-admin`).
 
 For each backend: recreate the scratch database, `migrate`, `serve`, run
@@ -39,11 +39,12 @@ KNOWN = {
     "bun": ROOT / "backends/typescript/bin/taskly-api",
     "bun-express": ROOT / "backends/typescript/bin/taskly-api-bun-express",
     "node-express": ROOT / "backends/typescript/bin/taskly-api-node-express",
+    "go": ROOT / "backends/go/bin/taskly-api",
 }
 # Backends that speak HTTP themselves (not behind an application server).
 # Bun's server (1.4.3) answers nothing to pipelined requests when the first one is
 # handled asynchronously (backends/typescript/README.md): it belongs behind a proxy, like Django.
-SERVES_HTTP_DIRECTLY = {"c", "rust", "bun-express", "node-express"}
+SERVES_HTTP_DIRECTLY = {"c", "rust", "go", "bun-express", "node-express"}
 
 BACKEND_ENV = {
     "DEBUG": "1",
@@ -133,7 +134,7 @@ def run_suite(module, env, extra):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("backends", nargs="+", help="c, rust, django, bun, bun-express, node-express, or a path to an executable")
+    parser.add_argument("backends", nargs="+", help="c, rust, go, django, bun, bun-express, node-express, or a path to an executable")
     parser.add_argument("--db", default=os.environ.get(
         "TASKLY_TEST_DATABASE_URL", "postgresql://localhost:5432/taskly_conformance_test"))
     parser.add_argument("--backend-db", help="DATABASE_URL for the backends when not --db (e.g. through PgBouncer)")

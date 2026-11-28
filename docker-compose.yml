@@ -108,6 +108,11 @@ services:
     build: { context: ., dockerfile: backends/typescript/Dockerfile }
     ports: ["8084:8080"]
 
+  api-go:
+    <<: *backend
+    build: { context: ., dockerfile: backends/go/Dockerfile }
+    ports: ["8087:8080"]
+
   api-bun-express:
     <<: *backend
     build: { context: ., dockerfile: backends/typescript/Dockerfile }
@@ -122,9 +127,9 @@ services:
   ui:
     build: { context: ., dockerfile: frontend/Dockerfile }
     environment:
-      API_UPSTREAM: api-rust:8080  # or api-c:8080 / api-django:8080 / api-bun:8080
+      API_UPSTREAM: api-rust:8080  # or api-c / api-go / api-django / api-bun / api-bun-express / api-node-express
     ports: ["3000:80"]
-    depends_on: [api-c, api-rust, api-django, api-bun]
+    depends_on: [api-c, api-rust, api-go, api-django, api-bun, api-bun-express, api-node-express]
 
 volumes:
   pgdata:

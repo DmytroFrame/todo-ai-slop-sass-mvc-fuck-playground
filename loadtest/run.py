@@ -42,6 +42,8 @@ BACKENDS = {
     "rust": {"image": "py-shit-api-rust", "cli": "taskly-api", "env": {"WORKERS": "2"}},  # tokio threads = CPUs
     "django": {"image": "py-shit-api-django", "cli": "bin/taskly-api", "env": {"PROCESSES": "2", "WORKERS": "8"}},
     # One event loop per process: two processes on one port, 8 connections each.
+    # One process; goroutines on GOMAXPROCS=2 threads (Go also reads the cgroup limit).
+    "go": {"image": "py-shit-api-go", "cli": "taskly-api", "env": {"WORKERS": "16", "GOMAXPROCS": "2"}},
     "bun": {"image": "py-shit-api-bun", "cli": "bin/taskly-api", "env": {"PROCESSES": "2", "WORKERS": "8"}},
     # The same TypeScript code on Express: Bun (node:http compat, node:cluster) and Node (reusePort).
     "bun-express": {"image": "py-shit-api-bun", "cli": "bin/taskly-api-bun-express", "env": {"PROCESSES": "2", "WORKERS": "8"}},
