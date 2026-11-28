@@ -443,13 +443,12 @@ static bool authenticate(ctx_t *ctx, int flags) {
     if (header && strncasecmp(header, "Bearer ", 7) == 0) token = header + 7;
     while (token && *token == ' ') token++;
 
+    /* Always on the primary: ending a session or deleting a token revokes it at once,
+     * which a lagging replica can't promise. The request's other reads may use one. */
+    bool reading = db_on_replica(ctx->db);
+    db_prefer_replica(ctx->db, false);
     bool ok = check_token(ctx, token, flags);
-    if (!ok && db_on_replica(ctx->db)) {
-        /* A replica may not have a session that was just created: the primary decides. */
-        db_prefer_replica(ctx->db, false);
-        ok = check_token(ctx, token, flags);
-    }
-    if (ok && db_on_replica(ctx->db) && wrote_recently(ctx->user.id)) db_prefer_replica(ctx->db, false);
+    if (ok && reading && !wrote_recently(ctx->user.id)) db_prefer_replica(ctx->db, true);
     if (!ok) {
         http_response_add_header(ctx->res, "WWW-Authenticate", "Bearer");
         respond_error(ctx, 401, "Invalid or missing access token.");

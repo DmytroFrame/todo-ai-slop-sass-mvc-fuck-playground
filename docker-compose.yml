@@ -2,37 +2,91 @@
 # interchangeable (spec/README.md). Pick the one behind the web app with
 # API_UPSTREAM on the `ui` service.
 #
+# PostgreSQL runs as a primary and three streaming replicas behind PgBouncer
+# (transaction pooling): backends write through `taskly` (the primary) and read
+# through `taskly_ro` (the replicas, round robin). See deploy/postgres/.
+#
 #   docker compose up --build            → http://localhost:3000
 #   docker compose exec api-rust taskly-api make-admin you@example.com
 
 x-backend: &backend
-  environment: &backend-env
+  environment:
     DEBUG: "1"                     # local development: Secure cookies off, console emails
-    DATABASE_URL: postgresql://taskly:taskly@db:5432/taskly
+    DATABASE_URL: postgresql://taskly:taskly@pgbouncer:6432/taskly
+    DATABASE_READ_URL: postgresql://taskly:taskly@pgbouncer:6432/taskly_ro
     JWT_SECRET: local-development-secret-change-me-0123456789
     APP_URL: http://localhost:3000
     EMAIL_BACKEND: console
     TRUST_PROXY: "1"               # behind the ui service's nginx
+  depends_on:
+    pgbouncer:
+      condition: service_started
+
+# What the backends rely on behind PgBouncer (spec/db/schema.md, server settings),
+# plus what replication needs.
+x-postgres-settings: &postgres-settings
+  [-c, timezone=UTC, -c, idle_in_transaction_session_timeout=5s, -c, lock_timeout=2s,
+   -c, statement_timeout=10s, -c, wal_keep_size=1GB, -c, hot_standby_feedback=on]
+
+x-postgres: &postgres
+  image: postgres:19
+  environment:
+    POSTGRES_DB: taskly
+    POSTGRES_USER: taskly
+    POSTGRES_PASSWORD: taskly
+    REPLICATION_PASSWORD: replicator
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U taskly -d taskly"]
+    interval: 3s
+    retries: 20
+
+x-replica: &replica
+  <<: *postgres
+  user: postgres
+  entrypoint: ["/deploy/replica-entrypoint.sh"]
+  command: *postgres-settings
+  environment:
+    PRIMARY_HOST: db
+    REPLICATION_PASSWORD: replicator
   depends_on:
     db:
       condition: service_healthy
 
 services:
   db:
-    image: postgres:19
-    environment:
-      POSTGRES_DB: taskly
-      POSTGRES_USER: taskly
-      POSTGRES_PASSWORD: taskly
+    <<: *postgres
+    entrypoint: ["docker-entrypoint.sh", "postgres"]
+    command: *postgres-settings
     ports:
       - "5432:5432"
     volumes:
       # postgres 18+ images keep data in a version-specific subdirectory of this path
       - pgdata:/var/lib/postgresql
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U taskly -d taskly"]
-      interval: 3s
-      retries: 10
+      - ./deploy/postgres/primary-init.sh:/docker-entrypoint-initdb.d/10-replication.sh:ro
+
+  db-replica-1:
+    <<: *replica
+    volumes: [pgreplica1:/var/lib/postgresql, ./deploy/postgres:/deploy:ro]
+
+  db-replica-2:
+    <<: *replica
+    volumes: [pgreplica2:/var/lib/postgresql, ./deploy/postgres:/deploy:ro]
+
+  db-replica-3:
+    <<: *replica
+    volumes: [pgreplica3:/var/lib/postgresql, ./deploy/postgres:/deploy:ro]
+
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.26.0-p0
+    volumes:
+      - ./deploy/postgres/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
+      - ./deploy/postgres/userlist.txt:/etc/pgbouncer/userlist.txt:ro
+    ports: ["6432:6432"]
+    depends_on:
+      db: { condition: service_healthy }
+      db-replica-1: { condition: service_healthy }
+      db-replica-2: { condition: service_healthy }
+      db-replica-3: { condition: service_healthy }
 
   api-c:
     <<: *backend
@@ -63,3 +117,6 @@ services:
 
 volumes:
   pgdata:
+  pgreplica1:
+  pgreplica2:
+  pgreplica3:

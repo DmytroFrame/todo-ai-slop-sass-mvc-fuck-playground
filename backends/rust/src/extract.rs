@@ -191,34 +191,24 @@ async fn user_from_api_token(state: &AppState, db: &crate::db::Db, token: &str) 
     Ok(User::load(db, user_id).await?)
 }
 
-/// Reads (GET/HEAD) authenticate on a replica when there is one; a miss is checked
-/// again on the primary, which may have a session the replica has not replayed yet.
-fn replica(parts: &Parts, state: &AppState) -> Option<crate::db::Db> {
-    let reading = parts.method == axum::http::Method::GET || parts.method == axum::http::Method::HEAD;
-    if reading { state.read_db.clone() } else { None }
-}
-
-async fn jwt_user(parts: &Parts, state: &AppState, token: &str) -> ApiResult<Option<(User, i64)>> {
-    if let Some(replica) = replica(parts, state)
-        && let Some(found) = user_from_jwt(state, &replica, token).await?
-    {
-        return Ok(Some(found));
-    }
+// Authentication always uses the primary: ending a session or deleting a token
+// revokes it at once, which a lagging replica can't promise. The handlers' own reads
+// may use a replica (AppState::reader_for).
+async fn jwt_user(state: &AppState, token: &str) -> ApiResult<Option<(User, i64)>> {
     user_from_jwt(state, &state.db, token).await
 }
 
-async fn api_token_user(parts: &Parts, state: &AppState, token: &str) -> ApiResult<Option<User>> {
-    if let Some(replica) = replica(parts, state)
-        && let Some(found) = user_from_api_token(state, &replica, token).await?
-    {
-        return Ok(Some(found));
-    }
+async fn api_token_user(state: &AppState, token: &str) -> ApiResult<Option<User>> {
     user_from_api_token(state, &state.db, token).await
+}
+
+fn is_read(parts: &Parts) -> bool {
+    parts.method == axum::http::Method::GET || parts.method == axum::http::Method::HEAD
 }
 
 /// A writing request: route this user's reads to the primary for a moment.
 fn note_request(parts: &Parts, state: &AppState, user: &User) {
-    if replica(parts, state).is_none() && state.read_db.is_some() {
+    if !is_read(parts) && state.read_db.is_some() {
         state.note_write(user.id);
     }
 }
@@ -228,7 +218,7 @@ const INVALID: &str = "Invalid or missing access token.";
 /// JWT only: returns the user and the session of the token.
 async fn authenticate_session(parts: &Parts, state: &AppState) -> ApiResult<(User, i64)> {
     let found = match bearer(parts) {
-        Some(token) if !token.starts_with("tk_") => jwt_user(parts, state, token).await?,
+        Some(token) if !token.starts_with("tk_") => jwt_user(state, token).await?,
         _ => None,
     };
     let found = found
@@ -278,7 +268,7 @@ impl FromRequestParts<AppState> for VerifiedUser {
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
         let user = match bearer(parts) {
             Some(token) if token.starts_with("tk_") => {
-                let user = api_token_user(parts, state, token).await?;
+                let user = api_token_user(state, token).await?;
                 if let Some(u) = &user {
                     note_request(parts, state, u);
                 }

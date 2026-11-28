@@ -155,8 +155,8 @@ requests per client IP per fixed minute window → 429 with `Retry-After`. With
 With `DATABASE_READ_URL` set (PostgreSQL only), a backend MAY serve reads from it:
 
 - only GET/HEAD requests, and only until the request writes (then the primary);
-- authentication that fails on the replica MUST be checked again on the primary
-  (a session created a moment ago may not have replicated yet);
+- authentication MUST use the primary: ending a session or deleting an API token
+  takes effect at once (§1), which a lagging replica can't guarantee;
 - after a user's write, that user's reads use the primary for
   `READ_AFTER_WRITE_SECONDS`, so they see their own changes;
 - admin listings may lag by the replication delay.

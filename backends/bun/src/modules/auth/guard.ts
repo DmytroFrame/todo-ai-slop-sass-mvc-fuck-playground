@@ -1,6 +1,7 @@
 // Authentication (spec/README.md §1). A JWT is valid only while its session exists;
-// personal API tokens (tk_…) work on /todos only. During GET/HEAD the lookup runs on
-// a replica and a miss is checked again on the primary.
+// personal API tokens (tk_…) work on /todos only. Lookups always use the primary:
+// ending a session or deleting a token revokes it at once, which a lagging replica
+// can't promise. The modules' own reads may use a replica (Databases.reader).
 
 import type { Config } from "../../config";
 import { bool, num, type Databases, type Executor } from "../../core/db";
@@ -50,10 +51,7 @@ export class Authenticator {
     return user;
   }
 
-  private async lookup<T>(find: (db: Executor) => Promise<T | null>): Promise<T | null> {
-    const db = this.dbs.reader();
-    const found = await find(db);
-    if (found || db === this.dbs.primary) return found;
+  private lookup<T>(find: (db: Executor) => Promise<T | null>): Promise<T | null> {
     return find(this.dbs.primary);
   }
 

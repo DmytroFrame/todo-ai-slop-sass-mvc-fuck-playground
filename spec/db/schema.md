@@ -149,5 +149,5 @@ description (`0001_initial.sql` → `1`, `initial`). A runner (each backend's
 5. commits — all pending migrations apply atomically or not at all.
 
 Rules: never edit an applied migration; add a new file to both directories in the
-same change; keep `check_parity.py` passing. Run migrations against the primary
-directly, not through PgBouncer.
+same change; keep `check_parity.py` passing. Migrations may run through PgBouncer in
+transaction mode (the whole run is one transaction); never against a replica.

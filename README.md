@@ -23,7 +23,8 @@ backends/
 
 frontend/                   SolidJS + TypeScript, types generated from the OpenAPI file
 deploy/backend.env.example  configuration shared by every backend
-docker-compose.yml          PostgreSQL + all four backends + the web app
+docker-compose.yml          PostgreSQL (primary + 3 replicas) behind PgBouncer, all four backends, the web app
+deploy/postgres/            replication setup and PgBouncer configuration
 Makefile                    build and test everything
 ```
 

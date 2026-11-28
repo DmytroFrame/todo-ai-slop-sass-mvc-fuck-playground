@@ -1,10 +1,12 @@
 """Reads from replicas (DATABASE_READ_URL), as in spec/README.md "Read replicas".
 
 GET/HEAD requests read from the "replica" database until they write; everything
-else uses "default" (the primary). After a user writes, their reads stay on the
-primary for READ_AFTER_WRITE_SECONDS, so they see their own changes.
+else uses "default" (the primary), and so does authentication. After a user writes,
+their reads stay on the primary for READ_AFTER_WRITE_SECONDS, so they see their own
+changes.
 """
 
+import contextlib
 import threading
 import time
 
@@ -30,6 +32,17 @@ def reading():
 
 def use_primary():
     _local.reading = False
+
+
+@contextlib.contextmanager
+def primary():
+    """Read from the primary inside the block, then go back to what the request had."""
+    was = reading()
+    _local.reading = False
+    try:
+        yield
+    finally:
+        _local.reading = was
 
 
 def note_user(request, user):

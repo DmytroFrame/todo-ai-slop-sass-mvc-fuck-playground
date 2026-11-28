@@ -80,13 +80,16 @@ def reset_database(db):
 
 
 class Backend:
-    def __init__(self, name, executable, db_url):
+    def __init__(self, name, executable, db_url, serve_url=None, read_url=None):
         self.name = name
         self.executable = str(executable)
         self.port = free_port()
         self.url = f"http://127.0.0.1:{self.port}"
         self.log = tempfile.NamedTemporaryFile(prefix=f"taskly-{name}-", suffix=".log", delete=False).name
-        self.env = {**os.environ, **BACKEND_ENV, "DATABASE_URL": db_url, "PORT": str(self.port)}
+        self.env = {**os.environ, **BACKEND_ENV, "DATABASE_URL": serve_url or db_url, "PORT": str(self.port)}
+        self.db_url = db_url  # direct, for the tests' own checks
+        if read_url:
+            self.env["DATABASE_READ_URL"] = read_url
         self.process = None
 
     def migrate(self):
@@ -131,6 +134,8 @@ def main():
     parser.add_argument("backends", nargs="+", help="c, rust, django, bun, or a path to an executable")
     parser.add_argument("--db", default=os.environ.get(
         "TASKLY_TEST_DATABASE_URL", "postgresql://localhost:5432/taskly_conformance_test"))
+    parser.add_argument("--backend-db", help="DATABASE_URL for the backends when not --db (e.g. through PgBouncer)")
+    parser.add_argument("--read-db", help="DATABASE_READ_URL for the backends (PostgreSQL replicas)")
     parser.add_argument("--protocol", action="store_true", help="also run raw-HTTP checks for path backends")
     parser.add_argument("--no-interop", action="store_true")
     parser.add_argument("-k", dest="pattern", help="only run tests matching this pattern")
@@ -147,12 +152,12 @@ def main():
 
     for name, executable in specs:
         print(f"\n=== {name}: API conformance", flush=True)
-        backend = Backend(name, executable, reset_database(args.db))
+        backend = Backend(name, executable, reset_database(args.db), args.backend_db, args.read_db)
         backend.migrate()
         backend.start()
         protocol = name in SERVES_HTTP_DIRECTLY or args.protocol
         env = {**backend.env, "TASKLY_BASE_URL": backend.url, "TASKLY_LOG": backend.log,
-               "TASKLY_DB": backend.env["DATABASE_URL"], "TASKLY_CMD": backend.executable,
+               "TASKLY_DB": backend.db_url, "TASKLY_CMD": backend.executable,
                "TASKLY_PROTOCOL": "1" if protocol else "0"}
         try:
             ok = run_suite("test_api", env, extra)
@@ -166,7 +171,7 @@ def main():
     if len(specs) > 1 and not args.no_interop:
         print(f"\n=== interop: {', '.join(n for n, _ in specs)} on one database", flush=True)
         db_url = reset_database(args.db)
-        backends = [Backend(name, exe, db_url) for name, exe in specs]
+        backends = [Backend(name, exe, db_url, args.backend_db, args.read_db) for name, exe in specs]
         backends[0].migrate()
         for b in backends:
             b.start()

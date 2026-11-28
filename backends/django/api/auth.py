@@ -105,13 +105,10 @@ def _from_api_token(token):
 
 
 def _lookup(find, token):
-    """On a replica, a miss is checked again on the primary: it may have a session the
-    replica has not replayed yet."""
-    found = find(token)
-    if not found and replicas.reading():
-        replicas.use_primary()
-        found = find(token)
-    return found
+    """Always on the primary: ending a session or deleting a token revokes it at once,
+    which a lagging replica can't promise. The view's own reads may use a replica."""
+    with replicas.primary():
+        return find(token)
 
 
 def require_session(view):
