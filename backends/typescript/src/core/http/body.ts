@@ -6,7 +6,7 @@ import { ApiError } from "../errors";
 export class JsonBody {
   constructor(private readonly data: Record<string, unknown>) {}
 
-  /** Parse the raw body text the router captured (see app.ts). */
+  /** Parse the raw body text the adapter captured (src/adapters). */
   static parse(raw: string, contentType: string | null): JsonBody {
     if (raw === "") return new JsonBody({});
     if (!(contentType ?? "").startsWith("application/json")) {

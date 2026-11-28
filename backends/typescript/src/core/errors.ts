@@ -1,5 +1,7 @@
 // JSON error responses: {"error": "...", "code": "...", "fields": {...}} (spec/api/openapi.yaml, Error).
 
+import { addHeader, json, type Reply, type ReplyHeaders } from "./http/reply";
+
 export type ErrorCode =
   | "email_not_verified"
   | "plan_limit_reached"
@@ -9,7 +11,7 @@ export type ErrorCode =
   | "csrf_check_failed";
 
 export class ApiError extends Error {
-  readonly headers = new Headers();
+  readonly headers: ReplyHeaders = {};
   readonly extra: Record<string, unknown> = {};
 
   constructor(
@@ -38,7 +40,7 @@ export class ApiError extends Error {
   }
 
   header(name: string, value: string) {
-    this.headers.append(name, value);
+    addHeader(this.headers, name, value);
     return this;
   }
 
@@ -49,18 +51,16 @@ export class ApiError extends Error {
 
   withStatus(status: number) {
     const copy = new ApiError(status, this.message, this.code);
-    this.headers.forEach((v, k) => copy.headers.append(k, v));
+    for (const [k, v] of Object.entries(this.headers)) copy.headers[k] = Array.isArray(v) ? [...v] : v;
     Object.assign(copy.extra, this.extra);
     return copy;
   }
 
-  toResponse(): Response {
+  toReply(): Reply {
     const body: Record<string, unknown> = { error: this.message };
     if (this.code) body.code = this.code;
     Object.assign(body, this.extra);
-    const headers = new Headers(this.headers);
-    headers.set("Content-Type", "application/json");
-    return new Response(JSON.stringify(body), { status: this.status, headers });
+    return json(body, this.status, this.headers);
   }
 }
 

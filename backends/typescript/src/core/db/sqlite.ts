@@ -1,15 +1,32 @@
-// SQLite through bun:sqlite: one connection for the process (Bun runs JavaScript on
-// one thread). Statements are synchronous; a transaction spans awaits, so while one
-// is open every other statement waits for it — otherwise it would run inside it.
+// SQLite behind the Database interface, over a synchronous connection: bun:sqlite on
+// Bun, node:sqlite on Node (src/core/db/drivers). One connection for the process
+// (JavaScript runs on one thread). Statements are synchronous; a transaction spans
+// awaits, so while one is open every other statement waits for it — otherwise it
+// would run inside it.
 
-import { Database as SqliteDb, type Statement } from "bun:sqlite";
 import { timed } from "../http/context";
 import { expand } from "./dialect";
 import type { Database, Executor, Param, Row } from "./types";
 
-type Bindings = Record<string, string | number | null>;
+export type Bindings = Record<string, string | number | null>;
 
-class Gate {
+/** The part of bun:sqlite's and node:sqlite's APIs this module uses. */
+export interface SqliteStatement {
+  all(bindings: Bindings): unknown[];
+  run(bindings: Bindings): { changes: number | bigint };
+}
+
+export interface SqliteConnection {
+  exec(sql: string): void;
+  prepare(sql: string): SqliteStatement;
+  close(): void;
+}
+
+/** sqlite:///path/to/file → /path/to/file */
+export const sqlitePath = (url: string) => url.slice("sqlite://".length);
+
+/** Lets one transaction at a time run; other statements wait while one is open. */
+export class Gate {
   private tail: Promise<void> = Promise.resolve();
   private open = false;
 
@@ -35,11 +52,16 @@ class Gate {
 
 export class SqliteDatabase implements Database, Executor {
   readonly engine = "sqlite" as const;
-  private readonly statements = new Map<string, { stmt: Statement; params: number[] }>();
+  private readonly statements = new Map<string, { stmt: SqliteStatement; params: number[] }>();
   private readonly gate = new Gate();
   private readonly inner: Executor;
 
-  private constructor(private readonly db: SqliteDb) {
+  constructor(private readonly db: SqliteConnection) {
+    // WAL: readers never block the writer; journal_size_limit: truncate the WAL after a checkpoint.
+    db.exec(
+      "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; " +
+        "PRAGMA busy_timeout = 10000; PRAGMA journal_size_limit = 67108864;",
+    );
     // Statements of the open transaction bypass the gate.
     this.inner = {
       engine: "sqlite",
@@ -48,16 +70,6 @@ export class SqliteDatabase implements Database, Executor {
       run: async (sql: string, params?: Param[]) => this.exec(sql, params, "run") as Promise<number>,
       script: async (sql: string) => void this.db.exec(sql),
     };
-  }
-
-  static open(url: string): SqliteDatabase {
-    const db = new SqliteDb(url.slice("sqlite://".length), { create: true });
-    // WAL: readers never block the writer; journal_size_limit: truncate the WAL after a checkpoint.
-    db.exec(
-      "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; " +
-        "PRAGMA busy_timeout = 10000; PRAGMA journal_size_limit = 67108864;",
-    );
-    return new SqliteDatabase(db);
   }
 
   private prepared(text: string) {
@@ -79,7 +91,7 @@ export class SqliteDatabase implements Database, Executor {
         const v = params[n - 1] ?? null;
         bindings[`$${n}`] = typeof v === "boolean" ? (v ? 1 : 0) : v;
       }
-      if (mode === "run") return stmt.run(bindings).changes;
+      if (mode === "run") return Number(stmt.run(bindings).changes);
       return stmt.all(bindings) as T[];
     });
   }

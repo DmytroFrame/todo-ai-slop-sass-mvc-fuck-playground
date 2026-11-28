@@ -1,11 +1,9 @@
 // Per-request state that lower layers need without threading it through every
-// call: the client address, whether reads may use a replica, and timings for the
-// Server-Timing header.
+// call: whether reads may use a replica, and timings for the Server-Timing header.
 
 import { AsyncLocalStorage } from "node:async_hooks";
 
 export interface RequestState {
-  ip: string;
   /** GET/HEAD and no write yet: reads may go to a replica. */
   reading: boolean;
   dbMs: number;
