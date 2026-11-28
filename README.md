@@ -19,7 +19,7 @@ backends/
   c/                        C17, own HTTP server, libpq/SQLite, OpenSSL
   rust/                     axum, sqlx (PostgreSQL/SQLite), rustls
   django/                   plain Django JSON API (PostgreSQL/SQLite)
-  bun/                      TypeScript on Bun + Elysia, raw SQL (PostgreSQL/SQLite)
+  typescript/               TypeScript: Bun + Elysia (more runtimes/frameworks to come), raw SQL
 
 frontend/                   SolidJS + TypeScript, types generated from the OpenAPI file
 deploy/backend.env.example  configuration shared by every backend
@@ -66,7 +66,7 @@ make test PG_URL=postgresql://localhost:5432  # unit, schema parity, conformance
 
 Individual parts have their own READMEs: [`spec`](spec/README.md),
 [`backends/c`](backends/c/README.md), [`backends/rust`](backends/rust/README.md),
-[`backends/django`](backends/django/README.md), [`backends/bun`](backends/bun/README.md),
+[`backends/django`](backends/django/README.md), [`backends/typescript`](backends/typescript/README.md),
 [`frontend`](frontend/README.md), [`loadtest`](loadtest/README.md).
 
 ## Adding a backend in another language

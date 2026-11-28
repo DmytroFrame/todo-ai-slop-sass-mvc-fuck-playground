@@ -105,7 +105,7 @@ services:
 
   api-bun:
     <<: *backend
-    build: { context: ., dockerfile: backends/bun/Dockerfile }
+    build: { context: ., dockerfile: backends/typescript/Dockerfile }
     ports: ["8084:8080"]
 
   ui:

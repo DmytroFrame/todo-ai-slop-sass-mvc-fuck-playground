@@ -36,11 +36,11 @@ KNOWN = {
     "c": ROOT / "backends/c/build/taskly-api",
     "rust": ROOT / "backends/rust/target/release/taskly-api",
     "django": ROOT / "backends/django/bin/taskly-api",
-    "bun": ROOT / "backends/bun/bin/taskly-api",
+    "bun": ROOT / "backends/typescript/bin/taskly-api",
 }
 # Backends that speak HTTP themselves (not behind an application server).
 # Bun's server (1.4.3) answers nothing to pipelined requests when the first one is
-# handled asynchronously (backends/bun/README.md): it belongs behind a proxy, like Django.
+# handled asynchronously (backends/typescript/README.md): it belongs behind a proxy, like Django.
 SERVES_HTTP_DIRECTLY = {"c", "rust"}
 
 BACKEND_ENV = {

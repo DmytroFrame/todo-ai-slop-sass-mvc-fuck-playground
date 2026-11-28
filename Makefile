@@ -31,7 +31,7 @@ build-django:
 	$(DJANGO_PY) -m pip install -q -r backends/django/requirements.txt
 
 build-bun:
-	cd backends/bun && bun install --frozen-lockfile
+	cd backends/typescript && bun install --frozen-lockfile
 
 build-frontend:
 	cd frontend && npm ci && npm run build
@@ -40,7 +40,7 @@ unit:
 	ctest --test-dir backends/c/build --output-on-failure
 	cd backends/rust && cargo test
 	cd backends/django && DEBUG=1 .venv/bin/python manage.py test api
-	cd backends/bun && bun test && bunx tsc --noEmit
+	cd backends/typescript && bun test && bunx tsc --noEmit
 	cd frontend && npm test
 
 spec-check:
@@ -56,7 +56,7 @@ e2e:
 	cd frontend && scripts/e2e.sh ../backends/c/build/taskly-api $(PG_URL)/taskly_c_e2e_test
 	cd frontend && scripts/e2e.sh ../backends/rust/target/release/taskly-api $(PG_URL)/taskly_rs_e2e_test
 	cd frontend && scripts/e2e.sh ../backends/django/bin/taskly-api $(PG_URL)/taskly_dj_e2e_test
-	cd frontend && scripts/e2e.sh ../backends/bun/bin/taskly-api $(PG_URL)/taskly_bun_e2e_test
+	cd frontend && scripts/e2e.sh ../backends/typescript/bin/taskly-api $(PG_URL)/taskly_bun_e2e_test
 
 test: unit spec-check conformance conformance-sqlite e2e
 
