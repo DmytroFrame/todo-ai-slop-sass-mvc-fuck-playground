@@ -1,21 +1,27 @@
 {
-  "name": "taskly-api-bun",
+  "name": "taskly-api-typescript",
   "private": true,
   "type": "module",
-  "description": "Taskly backend on Bun + Elysia (spec/README.md)",
+  "description": "Taskly backend in TypeScript: Bun + Elysia, Bun + Express, Node.js + Express (spec/README.md)",
   "scripts": {
-    "start": "bun run src/main.ts serve",
-    "migrate": "bun run src/main.ts migrate",
+    "start": "bun run src/runtime/bun-elysia.ts serve",
+    "start:bun-express": "bun run src/runtime/bun-express.ts serve",
+    "build:node": "bun build src/runtime/node-express.ts --target=node --format=esm --packages=external --outdir=dist --sourcemap=linked",
+    "start:node-express": "node --enable-source-maps dist/node-express.js serve",
+    "migrate": "bun run src/runtime/bun-elysia.ts migrate",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "elysia": "1.4.32",
+    "express": "5.3.0",
     "nodemailer": "10.5.0",
-    "pino": "10.4.0"
+    "pino": "10.4.0",
+    "postgres": "4.1.1"
   },
   "devDependencies": {
     "@types/bun": "1.4.4",
+    "@types/express": "5.0.6",
     "@types/nodemailer": "8.0.2",
     "typescript": "7.0.2"
   }

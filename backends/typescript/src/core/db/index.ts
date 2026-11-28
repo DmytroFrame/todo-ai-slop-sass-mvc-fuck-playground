@@ -3,14 +3,12 @@
 
 import type { Config } from "../../config";
 import { current } from "../http/context";
-import { PgDatabase } from "./postgres";
-import { SqliteDatabase } from "./sqlite";
-import type { Database, Executor } from "./types";
+import type { Database, DbDrivers, Executor } from "./types";
 
 export * from "./types";
 
-export function openDatabase(url: string, poolSize: number): Database {
-  return url.startsWith("sqlite:///") ? SqliteDatabase.open(url) : PgDatabase.open(url, poolSize);
+export function openDatabase(drivers: DbDrivers, url: string, poolSize: number): Database {
+  return url.startsWith("sqlite:///") ? drivers.sqlite(url) : drivers.postgres(url, poolSize);
 }
 
 const WRITE_SLOTS = 65536;
@@ -27,9 +25,10 @@ export class Databases {
     private readonly readAfterWriteSecs: number,
   ) {}
 
-  static open(config: Config, opts: { replicas: boolean }): Databases {
-    const primary = openDatabase(config.databaseUrl, config.dbPoolSize);
-    const replica = opts.replicas && config.databaseReadUrl ? openDatabase(config.databaseReadUrl, config.dbPoolSize) : null;
+  static open(drivers: DbDrivers, config: Config, opts: { replicas: boolean }): Databases {
+    const open = (url: string) => openDatabase(drivers, url, config.dbPoolSize);
+    const primary = open(config.databaseUrl);
+    const replica = opts.replicas && config.databaseReadUrl ? open(config.databaseReadUrl) : null;
     return new Databases(primary, replica, config.readAfterWriteSecs);
   }
 

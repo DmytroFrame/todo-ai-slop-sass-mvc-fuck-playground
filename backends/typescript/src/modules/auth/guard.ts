@@ -7,6 +7,7 @@ import type { Config } from "../../config";
 import { bool, num, type Databases, type Executor } from "../../core/db";
 import { ApiError } from "../../core/errors";
 import { current } from "../../core/http/context";
+import type { HeaderReader } from "../../core/http/route";
 import { verifyAccessToken } from "../../core/security/jwt";
 import { sha256Hex } from "../../core/security/tokens";
 import { alive } from "../sessions/service";
@@ -25,23 +26,23 @@ export class Authenticator {
   ) {}
 
   /** Account, session and admin endpoints: a JWT whose session is alive. */
-  async session(request: Request): Promise<SessionAuth> {
-    const token = bearer(request);
+  async session(headers: HeaderReader): Promise<SessionAuth> {
+    const token = bearer(headers);
     const found = token && !token.startsWith("tk_") ? await this.lookup((db) => this.fromJwt(db, token)) : null;
     if (!found?.user.isActive) throw ApiError.unauthorized();
     this.noteRequest(found.user);
     return found;
   }
 
-  async admin(request: Request): Promise<SessionAuth> {
-    const auth = await this.session(request);
+  async admin(headers: HeaderReader): Promise<SessionAuth> {
+    const auth = await this.session(headers);
     if (!auth.user.isAdmin) throw new ApiError(403, "Administrator access required.", "admin_required");
     return auth;
   }
 
   /** Todo endpoints: a JWT or a personal API token, and a confirmed email. */
-  async verified(request: Request): Promise<User> {
-    const token = bearer(request);
+  async verified(headers: HeaderReader): Promise<User> {
+    const token = bearer(headers);
     let user: User | null = null;
     if (token?.startsWith("tk_")) user = await this.lookup((db) => this.fromApiToken(db, token));
     else if (token) user = (await this.lookup((db) => this.fromJwt(db, token)))?.user ?? null;
@@ -85,8 +86,8 @@ export class Authenticator {
   }
 }
 
-function bearer(request: Request): string | null {
-  const value = request.headers.get("authorization") ?? "";
+function bearer(headers: HeaderReader): string | null {
+  const value = headers.get("authorization") ?? "";
   const space = value.indexOf(" ");
   if (space < 0 || value.slice(0, space).toLowerCase() !== "bearer") return null;
   const token = value.slice(space + 1).trim();

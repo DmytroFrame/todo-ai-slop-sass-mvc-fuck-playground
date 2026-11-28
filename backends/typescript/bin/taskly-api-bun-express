@@ -1,0 +1,4 @@
+#!/usr/bin/env sh
+# The standard backend CLI (spec/README.md §7): Bun + Express.
+#   taskly-api-bun-express migrate | serve | make-admin <email>
+cd "$(dirname "$0")/.." && exec bun run src/runtime/bun-express.ts "$@"

@@ -1,0 +1,28 @@
+# The Node.js image: Node.js + Express, postgres.js, node:sqlite. Bun only builds:
+# it runs the unit tests and bundles src/ into dist/node-express.js; the image runs
+# that bundle on Node with the production node_modules (packages stay external).
+# Build context: the repository root (migrations are read from spec/ at runtime).
+#   docker build -f backends/typescript/Dockerfile.node .
+FROM oven/bun:1.4.4-slim AS build
+WORKDIR /app/backends/typescript
+COPY backends/typescript/package.json backends/typescript/bun.lock ./
+RUN bun install --frozen-lockfile
+COPY spec/db/migrations /app/spec/db/migrations
+COPY backends/typescript .
+RUN bun test && bunx tsc --noEmit
+RUN rm -rf dist && bun run build:node
+RUN rm -rf node_modules && bun install --frozen-lockfile --production
+
+FROM node:24.20.0-slim
+WORKDIR /app/backends/typescript
+COPY spec/db/migrations /app/spec/db/migrations
+COPY backends/typescript/package.json ./
+COPY backends/typescript/bin ./bin
+COPY --from=build /app/backends/typescript/node_modules ./node_modules
+COPY --from=build /app/backends/typescript/dist ./dist
+# The bundle loads on Node (every import resolves): no command is a usage error, exit 2.
+RUN node dist/node-express.js check 2>/dev/null; [ $? -eq 2 ]
+ENV TASKLY_SPEC_DIR=/app/spec HOST=0.0.0.0 PORT=8080 NODE_ENV=production
+USER node
+EXPOSE 8080
+CMD ["bin/taskly-api-node-express", "serve"]

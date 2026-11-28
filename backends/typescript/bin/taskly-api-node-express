@@ -1,0 +1,16 @@
+#!/usr/bin/env sh
+# The standard backend CLI (spec/README.md §7): Node.js + Express.
+#   taskly-api-node-express migrate | serve | make-admin <email>
+# Node runs dist/node-express.js, bundled from src/ by Bun (`bun run build:node`). With
+# Bun installed the bundle is rebuilt here when a source file is newer; the Docker
+# image ships it prebuilt and has no Bun.
+set -e
+cd "$(dirname "$0")/.."
+bundle=dist/node-express.js
+if command -v bun >/dev/null 2>&1; then
+  if [ ! -f "$bundle" ] || [ -n "$(find src package.json bun.lock -newer "$bundle" -type f | head -n 1)" ]; then
+    bun build src/runtime/node-express.ts --target=node --format=esm --packages=external \
+      --outdir=dist --sourcemap=linked >&2
+  fi
+fi
+exec node --enable-source-maps "$bundle" "$@"

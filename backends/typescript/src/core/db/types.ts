@@ -20,6 +20,15 @@ export interface Database extends Executor {
   close(): Promise<void>;
 }
 
+/** How a runtime opens each engine (src/core/db/drivers). Injected, so the Node
+ * bundle never imports bun:* modules. */
+export interface DbDrivers {
+  /** For logs: which clients these are. */
+  name: string;
+  postgres(url: string, poolSize: number): Database;
+  sqlite(url: string): Database;
+}
+
 /** PostgreSQL returns BIGINT as text and booleans as booleans; SQLite returns 0/1. */
 export const num = (v: unknown): number => (typeof v === "number" ? v : Number(v));
 export const bool = (v: unknown): boolean => v === true || v === 1 || v === "1" || v === "t";

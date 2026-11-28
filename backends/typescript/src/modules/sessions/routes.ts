@@ -1,12 +1,11 @@
 // /api/v1/sessions: the caller's sessions (devices).
 
-import { Elysia } from "elysia";
 import type { Container } from "../../container";
 import { num, type Row } from "../../core/db";
 import { ApiError } from "../../core/errors";
 import { parseId } from "../../core/http/params";
-import { json, noContent, withCookie } from "../../core/http/respond";
-import { handle } from "../../core/http/route";
+import { json, noContent, withCookie } from "../../core/http/reply";
+import { del, get, type Route } from "../../core/http/route";
 
 export const SESSION_COLUMNS =
   "s.id, @TS(s.created_at) AS created_at, @TS(s.last_used_at) AS last_used_at, " +
@@ -21,53 +20,42 @@ export const sessionJson = (r: Row) => ({
   ip: String(r.ip),
 });
 
-export function sessionRoutes(c: Container) {
+export function sessionRoutes(c: Container): Route[] {
   const db = c.dbs.primary;
 
-  return new Elysia({ prefix: "/api/v1/sessions" })
-    .get(
-      "",
-      handle(async ({ request }) => {
-        const { user, sessionId } = await c.auth.session(request);
-        await c.sessions.purgeExpired(db, user.id); // a write: list from the primary too
-        const rows = await db.all(
-          `SELECT ${SESSION_COLUMNS} FROM sessions s WHERE s.user_id = $1 ORDER BY s.last_used_at DESC, s.id DESC`,
-          [user.id],
-        );
-        return json({ results: rows.map((r) => ({ ...sessionJson(r), current: num(r.id) === sessionId })) });
-      }),
-    )
-    .delete(
-      "",
-      handle(async ({ request, query }) => {
-        const { user, sessionId } = await c.auth.session(request);
-        const raw = query.keep_current;
-        if (raw !== undefined && !["true", "1", "false", "0"].includes(raw)) {
-          throw new ApiError(400, "keep_current must be true or false.");
-        }
-        const keepCurrent = raw === "true" || raw === "1";
-        const deleted = keepCurrent
-          ? await db.run("DELETE FROM sessions WHERE user_id = $1 AND id <> $2", [user.id, sessionId])
-          : await db.run("DELETE FROM sessions WHERE user_id = $1", [user.id]);
-        const res = json({ deleted });
-        return keepCurrent ? res : withCookie(res, c.sessions.cookie(null));
-      }),
-    )
-    .delete(
-      "/current",
-      handle(async ({ request }) => {
-        const { sessionId } = await c.auth.session(request);
-        await db.run("DELETE FROM sessions WHERE id = $1", [sessionId]);
-        return withCookie(noContent(), c.sessions.cookie(null));
-      }),
-    )
-    .delete(
-      "/:id",
-      handle(async ({ request, params }) => {
-        const { user, sessionId } = await c.auth.session(request);
-        const id = parseId(params.id);
-        if ((await db.run("DELETE FROM sessions WHERE id = $1 AND user_id = $2", [id, user.id])) === 0) throw ApiError.notFound();
-        return id === sessionId ? withCookie(noContent(), c.sessions.cookie(null)) : noContent();
-      }),
-    );
+  return [
+    get("/api/v1/sessions", async ({ headers }) => {
+      const { user, sessionId } = await c.auth.session(headers);
+      await c.sessions.purgeExpired(db, user.id); // a write: list from the primary too
+      const rows = await db.all(
+        `SELECT ${SESSION_COLUMNS} FROM sessions s WHERE s.user_id = $1 ORDER BY s.last_used_at DESC, s.id DESC`,
+        [user.id],
+      );
+      return json({ results: rows.map((r) => ({ ...sessionJson(r), current: num(r.id) === sessionId })) });
+    }),
+    del("/api/v1/sessions", async ({ headers, query }) => {
+      const { user, sessionId } = await c.auth.session(headers);
+      const raw = query.keep_current;
+      if (raw !== undefined && !["true", "1", "false", "0"].includes(raw)) {
+        throw new ApiError(400, "keep_current must be true or false.");
+      }
+      const keepCurrent = raw === "true" || raw === "1";
+      const deleted = keepCurrent
+        ? await db.run("DELETE FROM sessions WHERE user_id = $1 AND id <> $2", [user.id, sessionId])
+        : await db.run("DELETE FROM sessions WHERE user_id = $1", [user.id]);
+      const res = json({ deleted });
+      return keepCurrent ? res : withCookie(res, c.sessions.cookie(null));
+    }),
+    del("/api/v1/sessions/current", async ({ headers }) => {
+      const { sessionId } = await c.auth.session(headers);
+      await db.run("DELETE FROM sessions WHERE id = $1", [sessionId]);
+      return withCookie(noContent(), c.sessions.cookie(null));
+    }),
+    del("/api/v1/sessions/:id", async ({ headers, params }) => {
+      const { user, sessionId } = await c.auth.session(headers);
+      const id = parseId(params.id);
+      if ((await db.run("DELETE FROM sessions WHERE id = $1 AND user_id = $2", [id, user.id])) === 0) throw ApiError.notFound();
+      return id === sessionId ? withCookie(noContent(), c.sessions.cookie(null)) : noContent();
+    }),
+  ];
 }
