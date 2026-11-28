@@ -22,3 +22,6 @@ frontend/playwright-report/
 frontend/src/api/schema.d.ts
 deploy/backend.env
 loadtest/results/
+
+# Claude Code worktrees of parallel agents
+.claude/

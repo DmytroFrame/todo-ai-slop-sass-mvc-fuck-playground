@@ -36,8 +36,8 @@ BACKENDS = {
     "c": {
         "image": "py-shit-api-c",
         "cli": "taskly-api",
-        # One thread per connection: enough threads for every keep-alive client.
-        "env": {"WORKERS": "1024"},
+        # Event loop + handler threads: idle keep-alive connections need no thread.
+        "env": {"WORKERS": "32"},
     },
     "rust": {"image": "py-shit-api-rust", "cli": "taskly-api", "env": {"WORKERS": "2"}},  # tokio threads = CPUs
     "django": {"image": "py-shit-api-django", "cli": "bin/taskly-api", "env": {"PROCESSES": "2", "WORKERS": "8"}},

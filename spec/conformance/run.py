@@ -85,7 +85,7 @@ class Backend:
         self.executable = str(executable)
         self.port = free_port()
         self.url = f"http://127.0.0.1:{self.port}"
-        self.log = tempfile.NamedTemporaryFile(prefix=f"taskly-{name}-", suffix=".log", delete=False).name
+        self.log = tempfile.NamedTemporaryFile(prefix=f"taskly-{Path(name).name}-", suffix=".log", delete=False).name
         self.env = {**os.environ, **BACKEND_ENV, "DATABASE_URL": serve_url or db_url, "PORT": str(self.port)}
         self.db_url = db_url  # direct, for the tests' own checks
         if read_url:

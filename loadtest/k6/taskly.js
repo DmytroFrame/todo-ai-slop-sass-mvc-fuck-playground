@@ -49,7 +49,7 @@ const NAMES = [
   "todos.clear", "tokens.list", "admin.users", "admin.sessions", "admin.user_sessions",
   "script.list", "script.create", "script.update", "script.delete",
 ];
-const PARTS = ["db", "sql", "pool", "hash", "app", "total", "outside", "queries"];
+const PARTS = ["db", "sql", "pool", "queue", "hash", "app", "total", "outside", "queries"];
 const st = Object.fromEntries(PARTS.map((p) => [p, new Trend(`st_${p}`, p !== "queries")]));
 const unexpected = new Counter("unexpected_responses");
 
@@ -118,7 +118,7 @@ function record(res, name) {
       if (m[3] !== undefined) parts.queries = Number(m[3]);
     }
     const tags = { name };
-    for (const p of ["db", "sql", "pool", "hash", "app", "total", "queries"]) {
+    for (const p of ["db", "sql", "pool", "queue", "hash", "app", "total", "queries"]) {
       if (parts[p] !== undefined) st[p].add(parts[p], tags);
     }
     if (parts.total !== undefined) st.outside.add(Math.max(0, res.timings.duration - parts.total), tags);
