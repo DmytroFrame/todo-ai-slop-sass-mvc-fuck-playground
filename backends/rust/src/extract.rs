@@ -9,7 +9,7 @@ use axum::http::{StatusCode, header};
 use serde_json::{Map, Value};
 
 use crate::crypto::sha256_hex;
-use crate::db::{self, TimedExt};
+use crate::db::{self, Flag, TimedExt};
 use crate::error::{ApiError, ApiResult};
 use crate::jwt;
 use crate::models::User;
@@ -146,7 +146,7 @@ fn bearer(parts: &Parts) -> Option<&str> {
 }
 
 /// A valid JWT is not enough: its session must still exist (ending a session revokes its tokens).
-async fn user_from_jwt(state: &AppState, token: &str) -> ApiResult<Option<(User, i64)>> {
+async fn user_from_jwt(state: &AppState, db: &crate::db::Db, token: &str) -> ApiResult<Option<(User, i64)>> {
     let Some(claims) = jwt::verify(token, &state.config.jwt_secret) else {
         return Ok(None);
     };
@@ -159,25 +159,67 @@ async fn user_from_jwt(state: &AppState, token: &str) -> ApiResult<Option<(User,
     ))
     .bind(session_id)
     .bind(user_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(db)
     .timed()
     .await?;
     if alive.is_none() {
         return Ok(None);
     }
-    Ok(User::load(&state.db, user_id).await?.map(|u| (u, session_id)))
+    Ok(User::load(db, user_id).await?.map(|u| (u, session_id)))
 }
 
-async fn user_from_api_token(state: &AppState, token: &str) -> ApiResult<Option<User>> {
-    let user_id: Option<i64> =
-        db::query_scalar("UPDATE api_tokens SET last_used_at = @NOW WHERE key_hash = $1 RETURNING user_id")
-            .bind(sha256_hex(token))
-            .fetch_optional(&state.db)
+async fn user_from_api_token(state: &AppState, db: &crate::db::Db, token: &str) -> ApiResult<Option<User>> {
+    let hash = sha256_hex(token);
+    let found: Option<(i64, Flag)> = db::query_as(
+        "SELECT user_id, (last_used_at IS NULL OR last_used_at < @AGO('60 seconds')) FROM api_tokens WHERE key_hash = $1",
+    )
+    .bind(&hash)
+    .fetch_optional(db)
+    .timed()
+    .await?;
+    let Some((user_id, Flag(stale))) = found else {
+        return Ok(None);
+    };
+    if stale {
+        // last_used_at is kept to the minute: one write per token per minute, not per request.
+        db::query("UPDATE api_tokens SET last_used_at = @NOW WHERE key_hash = $1")
+            .bind(&hash)
+            .execute(&state.db)
             .timed()
             .await?;
-    match user_id {
-        Some(id) => Ok(User::load(&state.db, id).await?),
-        None => Ok(None),
+    }
+    Ok(User::load(db, user_id).await?)
+}
+
+/// Reads (GET/HEAD) authenticate on a replica when there is one; a miss is checked
+/// again on the primary, which may have a session the replica has not replayed yet.
+fn replica(parts: &Parts, state: &AppState) -> Option<crate::db::Db> {
+    let reading = parts.method == axum::http::Method::GET || parts.method == axum::http::Method::HEAD;
+    if reading { state.read_db.clone() } else { None }
+}
+
+async fn jwt_user(parts: &Parts, state: &AppState, token: &str) -> ApiResult<Option<(User, i64)>> {
+    if let Some(replica) = replica(parts, state)
+        && let Some(found) = user_from_jwt(state, &replica, token).await?
+    {
+        return Ok(Some(found));
+    }
+    user_from_jwt(state, &state.db, token).await
+}
+
+async fn api_token_user(parts: &Parts, state: &AppState, token: &str) -> ApiResult<Option<User>> {
+    if let Some(replica) = replica(parts, state)
+        && let Some(found) = user_from_api_token(state, &replica, token).await?
+    {
+        return Ok(Some(found));
+    }
+    user_from_api_token(state, &state.db, token).await
+}
+
+/// A writing request: route this user's reads to the primary for a moment.
+fn note_request(parts: &Parts, state: &AppState, user: &User) {
+    if replica(parts, state).is_none() && state.read_db.is_some() {
+        state.note_write(user.id);
     }
 }
 
@@ -186,12 +228,14 @@ const INVALID: &str = "Invalid or missing access token.";
 /// JWT only: returns the user and the session of the token.
 async fn authenticate_session(parts: &Parts, state: &AppState) -> ApiResult<(User, i64)> {
     let found = match bearer(parts) {
-        Some(token) if !token.starts_with("tk_") => user_from_jwt(state, token).await?,
+        Some(token) if !token.starts_with("tk_") => jwt_user(parts, state, token).await?,
         _ => None,
     };
-    found
+    let found = found
         .filter(|(u, _)| u.is_active)
-        .ok_or_else(|| ApiError::unauthorized(INVALID))
+        .ok_or_else(|| ApiError::unauthorized(INVALID))?;
+    note_request(parts, state, &found.0);
+    Ok(found)
 }
 
 /// Account, session and admin endpoints: a JWT whose session is alive.
@@ -233,7 +277,13 @@ impl FromRequestParts<AppState> for VerifiedUser {
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
         let user = match bearer(parts) {
-            Some(token) if token.starts_with("tk_") => user_from_api_token(state, token).await?,
+            Some(token) if token.starts_with("tk_") => {
+                let user = api_token_user(parts, state, token).await?;
+                if let Some(u) = &user {
+                    note_request(parts, state, u);
+                }
+                user
+            }
             Some(_) => authenticate_session(parts, state).await.ok().map(|(u, _)| u),
             None => None,
         };

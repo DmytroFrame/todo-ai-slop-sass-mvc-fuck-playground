@@ -17,6 +17,8 @@ typedef struct {
     char *cors_allow_origin;    /* NULL disables CORS headers */
 
     char *database_url;         /* libpq connection string or URI */
+    char *database_read_url;    /* DATABASE_READ_URL: replicas for reads ("" = none) */
+    int read_after_write_secs;  /* READ_AFTER_WRITE_SECONDS: a writer's reads stay on the primary */
 
     char *jwt_secret;
     int access_token_ttl;       /* seconds */

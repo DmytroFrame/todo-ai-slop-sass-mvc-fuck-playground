@@ -84,31 +84,32 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run(command: &str, arg: Option<&str>, config: Config) -> Result<(), String> {
-    sqlx::any::install_default_drivers();
-    let engine = db::set_engine(&config.database_url)?;
+async fn connect(database_url: &str, engine: db::Engine, config: &Config) -> Result<db::Db, String> {
     let url = match engine {
-        db::Engine::Sqlite if !config.database_url.contains('?') => format!("{}?mode=rwc", config.database_url),
-        _ => config.database_url.clone(),
+        db::Engine::Sqlite if !database_url.contains('?') => format!("{database_url}?mode=rwc"),
+        _ => database_url.to_owned(),
     };
-    let mut options = AnyConnectOptions::from_str(&url).map_err(|e| format!("DATABASE_URL: {e}"))?;
+    let mut options = AnyConnectOptions::from_str(&url).map_err(|e| format!("database URL: {e}"))?;
     // Per-statement timings feed Server-Timing (db::QueryTimingLayer); otherwise stay quiet.
     options = if config.server_timing {
         options.log_statements(log::LevelFilter::Debug)
     } else {
         options.disable_statement_logging()
     };
-    let pool = AnyPoolOptions::new()
+    AnyPoolOptions::new()
         .max_connections(config.db_pool_size)
         .after_connect(move |conn, _| {
             Box::pin(async move {
                 let setup = match engine {
-                    // All timestamps are exchanged in UTC; CURRENT_DATE is the UTC date.
+                    // All timestamps are exchanged in UTC; CURRENT_DATE is the UTC date. Behind
+                    // PgBouncer (transaction mode) the servers must default to UTC as well.
                     db::Engine::Postgres => "SET TIME ZONE 'UTC'",
-                    // WAL: readers never block the writer; busy_timeout: writers queue instead of failing.
+                    // WAL: readers never block the writer; busy_timeout: writers queue instead of
+                    // failing; journal_size_limit: truncate the WAL after a checkpoint.
                     db::Engine::Sqlite => {
                         "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; \
-                         PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 10000;"
+                         PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 10000; \
+                         PRAGMA journal_size_limit = 67108864;"
                     }
                 };
                 sqlx::raw_sql(setup).execute(conn).await.map(|_| ())
@@ -116,7 +117,13 @@ async fn run(command: &str, arg: Option<&str>, config: Config) -> Result<(), Str
         })
         .connect_with(options)
         .await
-        .map_err(|e| format!("database connection failed: {e}"))?;
+        .map_err(|e| format!("database connection failed: {e}"))
+}
+
+async fn run(command: &str, arg: Option<&str>, config: Config) -> Result<(), String> {
+    sqlx::any::install_default_drivers();
+    let engine = db::set_engine(&config.database_url)?;
+    let pool = connect(&config.database_url, engine, &config).await?;
 
     if command == "make-admin" {
         let email = arg.unwrap_or_default().trim().to_lowercase();
@@ -148,7 +155,12 @@ async fn run(command: &str, arg: Option<&str>, config: Config) -> Result<(), Str
         .await
         .map_err(|e| format!("cannot listen on {}:{}: {e}", config.host, config.port))?;
 
-    let state = AppState::new(pool.clone(), config.clone(), mailer);
+    let read_pool = match &config.database_read_url {
+        Some(url) if engine == db::Engine::Postgres => Some(connect(url, engine, &config).await?),
+        Some(_) => return Err("DATABASE_READ_URL needs PostgreSQL".into()),
+        None => None,
+    };
+    let state = AppState::new(pool.clone(), read_pool, config.clone(), mailer);
     let router = routes::router(state.clone());
     server::serve(listener, router, config)
         .await

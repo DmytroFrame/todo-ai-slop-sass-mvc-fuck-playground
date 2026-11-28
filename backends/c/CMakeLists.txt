@@ -44,10 +44,11 @@ foreach(engine postgres sqlite)
   set(out "${CMAKE_CURRENT_BINARY_DIR}/migrations_${engine}.c")
   add_custom_command(
     OUTPUT "${out}"
-    COMMAND ${CMAKE_COMMAND} -DOUT=${out} -DENGINE=${ENGINE} -DFILES=${files_arg}
+    COMMAND ${CMAKE_COMMAND} "-DOUT=${out}" "-DENGINE=${ENGINE}" "-DFILES=${files_arg}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_migrations.cmake"
     DEPENDS ${files} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_migrations.cmake"
-    COMMENT "Embedding ${engine} migrations")
+    COMMENT "Embedding ${engine} migrations"
+    VERBATIM)  # quoted: "|" would otherwise reach the shell as a pipe
   list(APPEND MIGRATION_SOURCES "${out}")
 endforeach()
 
@@ -79,7 +80,7 @@ target_include_directories(taskly_core PUBLIC src)
 target_compile_definitions(taskly_core PUBLIC _POSIX_C_SOURCE=200809L _DEFAULT_SOURCE _DARWIN_C_SOURCE)
 target_compile_options(taskly_core PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wno-unused-parameter)
 target_link_libraries(taskly_core PUBLIC
-  cjson PostgreSQL::PostgreSQL SQLite::SQLite3 OpenSSL::Crypto CURL::libcurl Threads::Threads)
+  cjson PostgreSQL::PostgreSQL $<IF:$<TARGET_EXISTS:SQLite3::SQLite3>,SQLite3::SQLite3,SQLite::SQLite3> OpenSSL::Crypto CURL::libcurl Threads::Threads)
 
 if(TASKLY_SANITIZE)
   target_compile_options(taskly_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)

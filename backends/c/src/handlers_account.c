@@ -36,6 +36,7 @@ static bool check_password(ctx_t *ctx, const char *password) {
     const char *params[] = {uid};
     db_result_t *r = db_query(ctx->db, "SELECT password_hash FROM users WHERE id = $1", 1, params);
     if (!r) return false;
+    db_park(ctx->db); /* no connection held while hashing */
     bool ok = db_rows(r) == 1 && password_verify(password, db_str(r, 0, "password_hash"));
     db_result_free(r);
     return ok;
@@ -144,6 +145,7 @@ void h_me_password(ctx_t *ctx) {
         char uid[24], sid[24];
         user_id_str(ctx, uid);
         snprintf(sid, sizeof sid, "%lld", (long long)ctx->session_id);
+        db_park(ctx->db); /* no connection held while hashing */
         char *hash = password_hash(new_password, &g_config.argon2);
         const char *params[] = {uid, hash};
         const char *session_params[] = {uid, sid};

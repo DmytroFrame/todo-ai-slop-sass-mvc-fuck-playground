@@ -16,6 +16,10 @@ pub struct Config {
     pub cors_allow_origin: Option<String>,
 
     pub database_url: String,
+    /// DATABASE_READ_URL: replicas for reads (PostgreSQL), optional.
+    pub database_read_url: Option<String>,
+    /// READ_AFTER_WRITE_SECONDS: after a write, the user's reads stay on the primary.
+    pub read_after_write_secs: i64,
 
     pub jwt_secret: String,
     pub access_token_ttl: i64,
@@ -123,6 +127,8 @@ impl Config {
             trust_proxy: var_bool("TRUST_PROXY", false),
             cors_allow_origin: var("CORS_ALLOW_ORIGIN"),
             database_url: var_or("DATABASE_URL", "postgresql://taskly:taskly@localhost:5432/taskly_rs"),
+            database_read_url: var("DATABASE_READ_URL").filter(|v| !v.is_empty()),
+            read_after_write_secs: var_num("READ_AFTER_WRITE_SECONDS", 2, 0, 3600, &mut errors),
             jwt_secret,
             access_token_ttl: var_num("ACCESS_TOKEN_TTL", 15 * 60, 30, 24 * 3600, &mut errors),
             argon2_memory_kib: var_num("ARGON2_MEMORY_KIB", 19 * 1024, 8, 4 * 1024 * 1024, &mut errors),

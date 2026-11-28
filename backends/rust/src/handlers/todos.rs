@@ -173,7 +173,7 @@ pub async fn list(
     let count: i64 = db::query_scalar_dynamic(format!("SELECT count(*) FROM todos WHERE {filter}"))
         .bind(user.id)
         .bind(&pattern)
-        .fetch_one(&state.db)
+        .fetch_one(state.reader_for(user.id))
         .timed()
         .await?;
     let rows: Vec<TodoRow> = db::query_as_dynamic(format!(
@@ -184,7 +184,7 @@ pub async fn list(
     .bind(&pattern)
     .bind(limit)
     .bind(offset)
-    .fetch_all(&state.db)
+    .fetch_all(state.reader_for(user.id))
     .timed()
     .await?;
 
@@ -250,7 +250,7 @@ pub async fn create(State(state): State<AppState>, VerifiedUser(user): VerifiedU
     Ok((StatusCode::CREATED, Json(row.to_json())).into_response())
 }
 
-async fn fetch(state: &AppState, owner: i64, id: i64) -> ApiResult<TodoRow> {
+async fn fetch(db: &crate::db::Db, owner: i64, id: i64) -> ApiResult<TodoRow> {
     db::query_as(concat!(
         "SELECT ",
         todo_columns!(),
@@ -258,7 +258,7 @@ async fn fetch(state: &AppState, owner: i64, id: i64) -> ApiResult<TodoRow> {
     ))
     .bind(id)
     .bind(owner)
-    .fetch_optional(&state.db)
+    .fetch_optional(db)
     .timed()
     .await?
     .ok_or_else(ApiError::not_found)
@@ -266,7 +266,7 @@ async fn fetch(state: &AppState, owner: i64, id: i64) -> ApiResult<TodoRow> {
 
 /// GET /todos/{id}
 pub async fn get(State(state): State<AppState>, VerifiedUser(user): VerifiedUser, Path(id): Path<String>) -> ApiResult {
-    let row = fetch(&state, user.id, parse_id(&id)?).await?;
+    let row = fetch(state.reader_for(user.id), user.id, parse_id(&id)?).await?;
     Ok(Json(row.to_json()).into_response())
 }
 
@@ -279,7 +279,7 @@ pub async fn update(
 ) -> ApiResult {
     let id = parse_id(&id)?;
     body.allow(WRITABLE_FIELDS)?;
-    let current = fetch(&state, user.id, id).await?;
+    let current = fetch(&state.db, user.id, id).await?;
     let mut input = TodoInput::from_row(&current);
     input.apply(&body)?;
 

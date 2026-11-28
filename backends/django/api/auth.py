@@ -6,6 +6,7 @@ from datetime import timedelta
 from django.conf import settings
 from django.utils import timezone
 
+from . import replicas
 from .http import ApiError
 from .models import ApiToken, Session, User
 from .security import random_token, sha256_hex, sign_access_token, verify_access_token
@@ -93,10 +94,24 @@ def _from_jwt(token):
 
 def _from_api_token(token):
     key_hash = sha256_hex(token)
-    updated = ApiToken.objects.filter(key_hash=key_hash).update(last_used_at=timezone.now())
-    if not updated:
+    found = ApiToken.objects.filter(key_hash=key_hash).values("id", "user_id", "last_used_at").first()
+    if not found:
         return None
-    return User.objects.filter(api_tokens__key_hash=key_hash, is_active=True).first()
+    # last_used_at is kept to the minute: one write per token per minute, not per request.
+    now = timezone.now()
+    if found["last_used_at"] is None or found["last_used_at"] < now - timedelta(seconds=60):
+        ApiToken.objects.filter(id=found["id"]).update(last_used_at=now)
+    return User.objects.filter(id=found["user_id"], is_active=True).first()
+
+
+def _lookup(find, token):
+    """On a replica, a miss is checked again on the primary: it may have a session the
+    replica has not replayed yet."""
+    found = find(token)
+    if not found and replicas.reading():
+        replicas.use_primary()
+        found = find(token)
+    return found
 
 
 def require_session(view):
@@ -105,10 +120,11 @@ def require_session(view):
     @functools.wraps(view)
     def wrapper(request, *args, **kwargs):
         token = _bearer(request)
-        found = _from_jwt(token) if token and not token.startswith("tk_") else None
+        found = _lookup(_from_jwt, token) if token and not token.startswith("tk_") else None
         if not found:
             raise ApiError.unauthorized()
         request.taskly_user, request.taskly_session_id = found
+        replicas.note_user(request, request.taskly_user)
         return view(request, *args, **kwargs)
 
     return wrapper
@@ -133,12 +149,13 @@ def require_verified(view):
         token = _bearer(request)
         user = None
         if token and token.startswith("tk_"):
-            user = _from_api_token(token)
+            user = _lookup(_from_api_token, token)
         elif token:
-            found = _from_jwt(token)
+            found = _lookup(_from_jwt, token)
             user = found[0] if found else None
         if not user:
             raise ApiError.unauthorized()
+        replicas.note_user(request, user)
         if not user.email_verified:
             raise ApiError(403, "Confirm your email address first.", code="email_not_verified")
         request.taskly_user = user

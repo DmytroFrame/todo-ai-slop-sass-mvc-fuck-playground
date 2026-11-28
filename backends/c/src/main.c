@@ -61,7 +61,10 @@ int main(int argc, char **argv) {
     if (!config_load()) return 1;
 
     /* By default one DB connection per worker; DB_POOL_SIZE can cap it (waits show in Server-Timing). */
-    if (!db_pool_init(g_config.database_url, serve ? g_config.db_pool_size : 1)) return 1;
+    /* Commands always talk to the primary; only `serve` reads from replicas. */
+    if (!db_pool_init(g_config.database_url, serve ? g_config.database_read_url : NULL,
+                      serve ? g_config.db_pool_size : 1))
+        return 1;
     if (admin) {
         int rc = make_admin(argv[2]);
         db_pool_close();

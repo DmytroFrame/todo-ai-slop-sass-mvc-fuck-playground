@@ -52,7 +52,8 @@ def database_from_url(url):
                 # Writers queue instead of failing; IMMEDIATE makes plan-limit checks race-free.
                 "transaction_mode": "IMMEDIATE",
                 "timeout": 10,
-                "init_command": "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=10000;",
+                # journal_size_limit: truncate the WAL after a checkpoint instead of keeping its peak size.
+                "init_command": "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=10000; PRAGMA journal_size_limit=67108864;",
             },
         }
     if parts.scheme in ("postgres", "postgresql"):
@@ -65,6 +66,9 @@ def database_from_url(url):
             "PORT": str(parts.port or ""),
             "CONN_MAX_AGE": 60,
             "CONN_HEALTH_CHECKS": True,
+            # Behind PgBouncer (transaction mode) server-side cursors would break, and the
+            # startup "options" are ignored: the servers must default to UTC as well.
+            "DISABLE_SERVER_SIDE_CURSORS": True,
             "OPTIONS": {"options": "-c timezone=UTC"},
         }
     raise ImproperlyConfigured("DATABASE_URL must start with postgresql:// or sqlite:///")
@@ -88,6 +92,7 @@ TASKLY = {
     "ARGON2_ITERATIONS": env_int("ARGON2_ITERATIONS", 2, 1, 100),
     "ARGON2_PARALLELISM": env_int("ARGON2_PARALLELISM", 1, 1, 64),
     "HASH_CONCURRENCY": env_int("HASH_CONCURRENCY", os.cpu_count() or 1, 1, 1024),
+    "READ_AFTER_WRITE_SECONDS": env_int("READ_AFTER_WRITE_SECONDS", 2, 0, 3600),
     "COOKIE_SECURE": env_bool("COOKIE_SECURE", not DEBUG),
     "APP_URL": env("APP_URL", "http://localhost:3000").rstrip("/"),
     "SITE_NAME": env("SITE_NAME", "Taskly"),
@@ -109,6 +114,11 @@ if TASKLY["EMAIL_BACKEND"] == "smtp" and not TASKLY["SMTP_URL"]:
     raise ImproperlyConfigured("SMTP_URL is required when EMAIL_BACKEND=smtp")
 
 DATABASES = {"default": database_from_url(env("DATABASE_URL", "postgresql://taskly:taskly@localhost:5432/taskly"))}
+if env("DATABASE_READ_URL"):
+    DATABASES["replica"] = database_from_url(env("DATABASE_READ_URL"))
+    if DATABASES["replica"]["ENGINE"] != DATABASES["default"]["ENGINE"] or "sqlite" in DATABASES["default"]["ENGINE"]:
+        raise ImproperlyConfigured("DATABASE_READ_URL needs PostgreSQL for both URLs")
+    DATABASE_ROUTERS = ["api.replicas.Router"]
 
 ALLOWED_HOSTS = ["*"]  # an API behind a reverse proxy; Host isn't used for anything
 INSTALLED_APPS = ["api"]

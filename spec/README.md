@@ -76,8 +76,9 @@ taskly_refresh=<token>; Path=/api/v1/auth/refresh; Max-Age=31536000; HttpOnly; S
 
 `tk_` + base64url of 32 random bytes; stored as SHA-256 hex plus the first 10
 characters (`key_prefix`). Accepted as `Authorization: Bearer tk_…` on `/todos`
-endpoints only (not account, sessions or admin). Using one updates `last_used_at`.
-They are credentials for scripts, not sessions.
+endpoints only (not account, sessions or admin). Using one updates `last_used_at`
+when it is unset or older than 60 s (it is accurate to a minute: scripts don't write
+on every request). They are credentials for scripts, not sessions.
 
 ### Email tokens
 
@@ -149,6 +150,19 @@ requests per client IP per fixed minute window → 429 with `Retry-After`. With
   `conformance/test_api.py::ProtocolTests` (header size, chunked bodies, keep-alive);
   backends behind an application server MAY leave them to the proxy.
 
+### Read replicas
+
+With `DATABASE_READ_URL` set (PostgreSQL only), a backend MAY serve reads from it:
+
+- only GET/HEAD requests, and only until the request writes (then the primary);
+- authentication that fails on the replica MUST be checked again on the primary
+  (a session created a moment ago may not have replicated yet);
+- after a user's write, that user's reads use the primary for
+  `READ_AFTER_WRITE_SECONDS`, so they see their own changes;
+- admin listings may lag by the replication delay.
+
+Commands (`migrate`, `make-admin`) always use `DATABASE_URL`.
+
 ## 7. Command line
 
 Every backend ships one executable with these commands:
@@ -165,7 +179,9 @@ Environment variables (all backends):
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `DATABASE_URL` | — | `postgresql://…` or `sqlite:///absolute/path.db` |
+| `DATABASE_URL` | — | `postgresql://…` or `sqlite:///absolute/path.db` (the primary) |
+| `DATABASE_READ_URL` | unset | PostgreSQL replicas for reads (§6, Read replicas) |
+| `READ_AFTER_WRITE_SECONDS` | `2` | after a write, the user's reads stay on the primary |
 | `HOST`, `PORT` | `0.0.0.0`, `8080` | listen address |
 | `DEBUG` | `0` | development mode: relaxed `JWT_SECRET`, `COOKIE_SECURE` defaults to off |
 | `JWT_SECRET` | — (required unless `DEBUG`) | ≥ 32 characters; share it between backends that serve one database |

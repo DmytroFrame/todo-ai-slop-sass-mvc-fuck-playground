@@ -32,12 +32,23 @@ typedef struct db_result db_result_t;
 /* Active engine, set by db_pool_init(). */
 extern db_engine_t g_db_engine;
 
-bool db_pool_init(const char *database_url, int size);
+/* read_url (DATABASE_READ_URL, may be NULL): a PostgreSQL replica pool for reads. */
+bool db_pool_init(const char *database_url, const char *read_url, int size);
 void db_pool_close(void);
+bool db_has_replica(void);
 
-/* Borrow a connection; blocks until one is free. Never returns NULL. */
+/*
+ * A handle for one request (or command). It borrows a pooled connection on the first
+ * query, blocking until one is free, and keeps it until db_park() or db_release().
+ * With db_prefer_replica(), SELECTs outside a transaction use the replica pool; the
+ * first other statement moves the handle to the primary for the rest of its life.
+ */
 db_conn_t *db_acquire(void);
 void db_release(db_conn_t *conn);
+/* Give the connection back unless a transaction is open (e.g. before hashing a password). */
+void db_park(db_conn_t *conn);
+void db_prefer_replica(db_conn_t *conn, bool on);
+bool db_on_replica(const db_conn_t *conn);
 
 /* Run a query; NULL on error (logged, except unique violations). Free with db_result_free(). */
 db_result_t *db_query(db_conn_t *conn, const char *sql, int nparams, const char *const *params);

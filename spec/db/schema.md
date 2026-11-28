@@ -98,6 +98,30 @@ Deleting a user cascades to all of their rows.
 Write timestamps in UTC. Connections to SQLite must run `PRAGMA foreign_keys = ON`.
 The API renders every timestamp as `YYYY-MM-DDTHH:MM:SSZ` regardless of storage.
 
+## Indexes and storage
+
+Besides primary keys and the unique columns: `sessions (user_id, last_used_at)`,
+`sessions (previous_refresh_token_hash)`, `sessions (last_used_at)`,
+`api_tokens (user_id)`, `email_tokens (user_id, purpose, created_at)`,
+`todos (owner_id)`. Columns that change often (`todos.is_done`, `last_used_at` of
+tokens) are deliberately not indexed, and `todos`/`api_tokens` keep 10 % free space
+per page (PostgreSQL `fillfactor = 90`), so their updates are HOT: no index writes.
+
+## PostgreSQL server settings
+
+Backends may sit behind PgBouncer in transaction mode, where a session `SET` does not
+stick. The servers therefore provide what the backends rely on:
+
+| Setting | Value | Why |
+|---|---|---|
+| `timezone` | `UTC` | `CURRENT_DATE` and timestamp rendering are UTC |
+| `idle_in_transaction_session_timeout` | `5s` | an abandoned transaction can't hold locks |
+| `lock_timeout` | `2s` | a blocked statement fails instead of queueing forever |
+| `statement_timeout` | `10s` | a runaway query can't occupy a connection |
+
+PgBouncer needs `max_prepared_statements > 0` (sqlx and Bun prepare statements) and
+`ignore_startup_parameters = extra_float_digits,options`.
+
 ## Migrations
 
 Files are named `NNNN_description.sql` (lowercase `[a-z0-9_]`) with the same numbers
@@ -125,4 +149,5 @@ description (`0001_initial.sql` → `1`, `initial`). A runner (each backend's
 5. commits — all pending migrations apply atomically or not at all.
 
 Rules: never edit an applied migration; add a new file to both directories in the
-same change; keep `check_parity.py` passing.
+same change; keep `check_parity.py` passing. Run migrations against the primary
+directly, not through PgBouncer.

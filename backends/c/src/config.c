@@ -55,6 +55,8 @@ bool config_load(void) {
     c->cors_allow_origin = env_dup("CORS_ALLOW_ORIGIN", NULL);
 
     c->database_url = env_dup("DATABASE_URL", "postgresql://taskly:taskly@localhost:5432/taskly_c");
+    c->database_read_url = env_dup("DATABASE_READ_URL", "");
+    ok &= env_int("READ_AFTER_WRITE_SECONDS", 2, 0, 3600, &c->read_after_write_secs);
 
     c->jwt_secret = env_dup("JWT_SECRET", NULL);
     if (!c->jwt_secret) {

@@ -35,7 +35,7 @@ pub async fn plans() -> Json<Value> {
     Json(json!({ "plans": plans::PLANS.iter().map(plans::Plan::to_json).collect::<Vec<_>>() }))
 }
 
-async fn me_json(state: &AppState, user: &User) -> ApiResult<Value> {
+async fn me_json(db: &crate::db::Db, user: &User) -> ApiResult<Value> {
     let (todos, tokens, sessions): (i64, i64, i64) = db::query_as(concat!(
         "SELECT (SELECT count(*) FROM todos WHERE owner_id = $1), \
                 (SELECT count(*) FROM api_tokens WHERE user_id = $1), \
@@ -44,7 +44,7 @@ async fn me_json(state: &AppState, user: &User) -> ApiResult<Value> {
         ")"
     ))
     .bind(user.id)
-    .fetch_one(&state.db)
+    .fetch_one(db)
     .timed()
     .await?;
     let mut body = user.to_json();
@@ -67,7 +67,7 @@ async fn check_password(state: &AppState, user_id: i64, password: &str) -> ApiRe
 
 /// GET /me
 pub async fn me(State(state): State<AppState>, SessionUser(user, _): SessionUser) -> ApiResult {
-    Ok(Json(me_json(&state, &user).await?).into_response())
+    Ok(Json(me_json(state.reader_for(user.id), &user).await?).into_response())
 }
 
 /// PATCH /me {full_name}
@@ -93,7 +93,7 @@ pub async fn me_update(State(state): State<AppState>, SessionUser(user, _): Sess
             .await?
         }
     };
-    Ok(Json(me_json(&state, &user).await?).into_response())
+    Ok(Json(me_json(&state.db, &user).await?).into_response())
 }
 
 /// POST /me/password {current_password, new_password}: returns a fresh session.
@@ -174,7 +174,7 @@ pub async fn me_plan(State(state): State<AppState>, SessionUser(user, _): Sessio
     .fetch_one(&state.db)
     .timed()
     .await?;
-    Ok(Json(me_json(&state, &updated).await?).into_response())
+    Ok(Json(me_json(&state.db, &updated).await?).into_response())
 }
 
 macro_rules! token_columns {
@@ -213,7 +213,7 @@ pub async fn tokens_list(State(state): State<AppState>, SessionUser(user, _): Se
         " FROM api_tokens WHERE user_id = $1 ORDER BY created_at DESC, id DESC"
     ))
     .bind(user.id)
-    .fetch_all(&state.db)
+    .fetch_all(state.reader_for(user.id))
     .timed()
     .await?;
     Ok(Json(json!({ "results": rows.iter().map(TokenRow::to_json).collect::<Vec<_>>() })).into_response())

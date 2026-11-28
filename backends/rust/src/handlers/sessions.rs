@@ -181,7 +181,7 @@ pub async fn admin_users(
     let pattern = like_pattern(params.get("q").map(String::as_str).unwrap_or(""));
     let count: i64 = db::query_scalar("SELECT count(*) FROM users WHERE email @ILIKE($1) OR full_name @ILIKE($1)")
         .bind(&pattern)
-        .fetch_one(&state.db)
+        .fetch_one(state.reader())
         .timed()
         .await?;
     let rows: Vec<AdminUserRow> = db::query_as(concat!(
@@ -197,7 +197,7 @@ pub async fn admin_users(
     .bind(&pattern)
     .bind(limit)
     .bind(offset)
-    .fetch_all(&state.db)
+    .fetch_all(state.reader())
     .timed()
     .await?;
     let results = rows
@@ -269,7 +269,7 @@ pub async fn admin_sessions(
     }
     let count: i64 = db::query_scalar(concat!("SELECT count(*) FROM sessions s ", filter!()))
         .bind(user_id)
-        .fetch_one(&state.db)
+        .fetch_one(state.reader())
         .timed()
         .await?;
     let rows: Vec<AdminSessionRow> = db::query_as(concat!(
@@ -282,7 +282,7 @@ pub async fn admin_sessions(
     .bind(user_id)
     .bind(limit)
     .bind(offset)
-    .fetch_all(&state.db)
+    .fetch_all(state.reader())
     .timed()
     .await?;
     let results = rows

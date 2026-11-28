@@ -211,9 +211,10 @@ where
 /// A write transaction. SQLite takes the write lock up front, so check-then-insert
 /// sequences (plan limits) can't interleave.
 pub async fn begin(db: &Db) -> sqlx::Result<Transaction<'static, Any>> {
+    // Timed: waiting for a pooled connection here is database time too.
     match engine() {
-        Engine::Postgres => db.begin().await,
-        Engine::Sqlite => db.begin_with("BEGIN IMMEDIATE").await,
+        Engine::Postgres => db.begin().timed().await,
+        Engine::Sqlite => db.begin_with("BEGIN IMMEDIATE").timed().await,
     }
 }
 

@@ -115,6 +115,7 @@ void h_signup(ctx_t *ctx) {
     } else if (full_name && utf8_length(full_name) > 150) {
         respond_field_error(ctx, "full_name", "Ensure this field has at most 150 characters.");
     } else {
+        db_park(ctx->db); /* no connection held while hashing */
         char *hash = password_hash(password, &g_config.argon2);
         const char *params[] = {trimmed, hash, full_name ? full_name : ""};
         db_result_t *r = db_query(ctx->db,
@@ -163,6 +164,7 @@ void h_login(ctx_t *ctx) {
     char *stored = NULL;
     bool found = user_by_email(ctx, trimmed, &user, &stored);
     /* Always hash so the response time doesn't reveal whether the email exists. */
+    db_park(ctx->db); /* no connection held while hashing */
     bool ok = password_verify(password, found ? stored : dummy_hash()) && found && user.is_active;
 
     if (!ok) {
@@ -171,6 +173,7 @@ void h_login(ctx_t *ctx) {
         char uid[24];
         snprintf(uid, sizeof uid, "%lld", (long long)user.id);
         if (password_needs_rehash(stored, &g_config.argon2)) {
+            db_park(ctx->db); /* no connection held while hashing */
             char *rehash = password_hash(password, &g_config.argon2);
             const char *params[] = {uid, rehash};
             db_exec(ctx->db, "UPDATE users SET password_hash = $2 WHERE id = $1", 2, params);
@@ -217,73 +220,55 @@ void h_refresh(ctx_t *ctx) {
     crypto_sha256_hex(token, hash);
     free(token);
 
-    if (!db_begin(ctx->db)) {
-        respond_server_error(ctx);
-        return;
-    }
-    const char *params[] = {hash};
-    db_result_t *r = db_query(ctx->db,
-                           "SELECT s.id, s.user_id, " SESSION_ALIVE("s.") " AS alive, u.is_active "
-                           "FROM sessions s JOIN users u ON u.id = s.user_id "
-                           "WHERE s.refresh_token_hash = $1 @FOR_UPDATE_OF(s)",
-                           1, params);
-    if (!r) {
-        db_rollback(ctx->db);
-        respond_server_error(ctx);
-        return;
-    }
-
-    if (db_rows(r) == 0) {
-        db_result_free(r);
-        /* Not the current token. If it's the previous one, the token was copied. */
-        db_result_t *reuse = db_query(ctx->db,
-                                   "DELETE FROM sessions WHERE previous_refresh_token_hash = $1 RETURNING id, user_id",
-                                   1, params);
-        if (reuse && db_rows(reuse) > 0) {
-            log_info("refresh token replay for user %s: ended session %s",
-                     db_str(reuse, 0, "user_id"), db_str(reuse, 0, "id"));
-        }
-        if (reuse) db_result_free(reuse);
-        db_commit(ctx->db);
-        refresh_rejected(ctx);
-        return;
-    }
-
-    int64_t session_id = db_int(r, 0, "id");
-    int64_t user_id = db_int(r, 0, "user_id");
-    bool alive = db_bool(r, 0, "alive") && db_bool(r, 0, "is_active");
-    char sid[24];
-    snprintf(sid, sizeof sid, "%lld", (long long)session_id);
-    db_result_free(r);
-
-    if (!alive) {
-        const char *del[] = {sid};
-        db_exec(ctx->db, "DELETE FROM sessions WHERE id = $1", 1, del);
-        db_commit(ctx->db);
-        refresh_rejected(ctx);
-        return;
-    }
-
     char *fresh = crypto_random_token("rt_", 32);
     char fresh_hash[65];
     crypto_sha256_hex(fresh, fresh_hash);
     const char *ua = http_header(ctx->req, "user-agent");
     char ua_short[256];
     snprintf(ua_short, sizeof ua_short, "%s", ua && utf8_valid(ua) ? ua : "");
-    const char *update[] = {sid, fresh_hash, ua_short, ctx->req->client_ip};
-    bool ok = db_exec(ctx->db,
-                      "UPDATE sessions SET previous_refresh_token_hash = refresh_token_hash, "
-                      "refresh_token_hash = $2, last_used_at = @NOW, user_agent = $3, ip = $4 WHERE id = $1",
-                      4, update) &&
-              db_commit(ctx->db);
-    if (ok) {
-        session_cookie_set(ctx, fresh);
-        respond_json(ctx, 200, access_token_json(user_id, session_id));
-    } else {
-        db_rollback(ctx->db);
+
+    /* One statement, no transaction: the row is locked only while it is updated. A
+     * concurrent refresh with the same token re-checks the condition after this one
+     * commits, finds the token rotated away and is treated like a replay below. */
+    const char *rotate[] = {hash, fresh_hash, ua_short, ctx->req->client_ip};
+    db_result_t *r = db_query(ctx->db,
+                           "UPDATE sessions SET previous_refresh_token_hash = refresh_token_hash, "
+                           "refresh_token_hash = $2, last_used_at = @NOW, user_agent = $3, ip = $4 "
+                           "WHERE refresh_token_hash = $1 AND " SESSION_ALIVE("") " "
+                           "AND EXISTS (SELECT 1 FROM users u WHERE u.id = sessions.user_id AND u.is_active) "
+                           "RETURNING id, user_id",
+                           4, rotate);
+    if (!r) {
+        free(fresh);
         respond_server_error(ctx);
+        return;
     }
+    if (db_rows(r) == 1) {
+        int64_t session_id = db_int(r, 0, "id");
+        int64_t user_id = db_int(r, 0, "user_id");
+        db_result_free(r);
+        session_cookie_set(ctx, fresh);
+        free(fresh);
+        respond_json(ctx, 200, access_token_json(user_id, session_id));
+        return;
+    }
+    db_result_free(r);
     free(fresh);
+
+    /* Not rotated: an expired session, an inactive user, or a previous (copied) token. */
+    const char *params[] = {hash};
+    db_result_t *gone = db_query(ctx->db,
+                              "DELETE FROM sessions WHERE refresh_token_hash = $1 OR previous_refresh_token_hash = $1 "
+                              "RETURNING id, user_id, previous_refresh_token_hash = $1 AS replayed",
+                              1, params);
+    for (int i = 0; gone && i < db_rows(gone); i++) {
+        if (db_bool(gone, i, "replayed")) {
+            log_info("refresh token replay for user %s: ended session %s", db_str(gone, i, "user_id"),
+                     db_str(gone, i, "id"));
+        }
+    }
+    if (gone) db_result_free(gone);
+    refresh_rejected(ctx);
 }
 
 /*

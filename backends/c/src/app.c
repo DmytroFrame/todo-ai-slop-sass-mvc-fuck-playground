@@ -3,6 +3,7 @@
  */
 #include "app.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -366,18 +367,35 @@ cJSON *session_start(ctx_t *ctx, const user_t *user) {
 
 /* ------------------------------------------------------------- authentication */
 
+/* Read-your-writes with replicas: after a user's write, their reads go to the primary
+ * for READ_AFTER_WRITE_SECONDS. Users share slots by id modulo the table size; a
+ * collision only sends another user's reads to the primary as well. */
+#define WRITE_SLOTS 65536
+static _Atomic int64_t last_write[WRITE_SLOTS];
+
+static bool wrote_recently(int64_t user_id) {
+    return now_unix() - atomic_load(&last_write[user_id % WRITE_SLOTS]) < g_config.read_after_write_secs;
+}
+
+static void note_write(int64_t user_id) {
+    atomic_store(&last_write[user_id % WRITE_SLOTS], now_unix());
+}
+
 static bool auth_api_token(ctx_t *ctx, const char *raw) {
     char hash[65];
     crypto_sha256_hex(raw, hash);
     const char *params[] = {hash};
     db_result_t *r = db_query(ctx->db,
-                           "UPDATE api_tokens SET last_used_at = @NOW WHERE key_hash = $1 "
-                           "RETURNING user_id",
+                           "SELECT user_id, (last_used_at IS NULL OR last_used_at < @AGO('60 seconds')) AS stale "
+                           "FROM api_tokens WHERE key_hash = $1",
                            1, params);
     if (!r) return false;
     bool found = db_rows(r) == 1;
     int64_t uid = found ? db_int(r, 0, "user_id") : 0;
+    bool stale = found && db_bool(r, 0, "stale");
     db_result_free(r);
+    /* last_used_at is kept to the minute: one write per token per minute, not per request. */
+    if (stale) db_exec(ctx->db, "UPDATE api_tokens SET last_used_at = @NOW WHERE key_hash = $1", 1, params);
     if (!found || !user_load(ctx->db, uid, &ctx->user)) return false;
     ctx->auth = AUTH_API_TOKEN;
     return true;
@@ -403,13 +421,7 @@ static bool auth_jwt(ctx_t *ctx, const char *raw) {
     return true;
 }
 
-/* Returns false after responding with an error. */
-static bool authenticate(ctx_t *ctx, int flags) {
-    const char *header = http_header(ctx->req, "authorization");
-    const char *token = NULL;
-    if (header && strncasecmp(header, "Bearer ", 7) == 0) token = header + 7;
-    while (token && *token == ' ') token++;
-
+static bool check_token(ctx_t *ctx, const char *token, int flags) {
     bool ok = false;
     if (token && *token) {
         bool is_api_token = strncmp(token, "tk_", 3) == 0;
@@ -421,6 +433,23 @@ static bool authenticate(ctx_t *ctx, int flags) {
         ctx->auth = AUTH_NONE;
         ok = false;
     }
+    return ok;
+}
+
+/* Returns false after responding with an error. */
+static bool authenticate(ctx_t *ctx, int flags) {
+    const char *header = http_header(ctx->req, "authorization");
+    const char *token = NULL;
+    if (header && strncasecmp(header, "Bearer ", 7) == 0) token = header + 7;
+    while (token && *token == ' ') token++;
+
+    bool ok = check_token(ctx, token, flags);
+    if (!ok && db_on_replica(ctx->db)) {
+        /* A replica may not have a session that was just created: the primary decides. */
+        db_prefer_replica(ctx->db, false);
+        ok = check_token(ctx, token, flags);
+    }
+    if (ok && db_on_replica(ctx->db) && wrote_recently(ctx->user.id)) db_prefer_replica(ctx->db, false);
     if (!ok) {
         http_response_add_header(ctx->res, "WWW-Authenticate", "Bearer");
         respond_error(ctx, 401, "Invalid or missing access token.");
@@ -566,8 +595,11 @@ static void handle(ctx_t *ctx_ptr) {
     }
 
     ctx.db = db_acquire();
+    bool reading = strcmp(req->method, "GET") == 0 || strcmp(req->method, "HEAD") == 0;
+    db_prefer_replica(ctx.db, reading);
     if (!(route->flags & (F_AUTH_JWT | F_AUTH_ANY)) || authenticate(&ctx, route->flags)) {
         route->handler(&ctx);
+        if (!reading && ctx.auth != AUTH_NONE) note_write(ctx.user.id);
     }
     db_release(ctx.db);
     if (ctx.auth != AUTH_NONE) user_free(&ctx.user);

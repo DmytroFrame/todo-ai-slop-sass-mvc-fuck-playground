@@ -180,55 +180,41 @@ pub async fn refresh(State(state): State<AppState>, client: Client, headers: Hea
     };
     let hash = sha256_hex(&token);
 
-    let mut tx = db::begin(&state.db).await?;
-    let row: Option<(i64, i64, Flag)> = db::query_as(concat!(
-        "SELECT s.id, s.user_id, (",
-        session_alive!("s."),
-        ") AND u.is_active FROM sessions s JOIN users u ON u.id = s.user_id \
-         WHERE s.refresh_token_hash = $1 @FOR_UPDATE_OF(s)"
+    // One statement, no transaction: the row is locked only while it is updated. A
+    // concurrent refresh with the same token re-checks the condition after this one
+    // commits, finds the token rotated away and is treated like a replay below.
+    let fresh = random_token("rt_");
+    let rotated: Option<(i64, i64)> = db::query_as(concat!(
+        "UPDATE sessions SET previous_refresh_token_hash = refresh_token_hash, refresh_token_hash = $2, \
+         last_used_at = @NOW, user_agent = $3, ip = $4 WHERE refresh_token_hash = $1 AND ",
+        session_alive!(""),
+        " AND EXISTS (SELECT 1 FROM users u WHERE u.id = sessions.user_id AND u.is_active) RETURNING id, user_id"
     ))
     .bind(&hash)
-    .fetch_optional(&mut *tx)
-    .timed()
-    .await?;
-
-    let Some((session_id, user_id, Flag(alive))) = row else {
-        // Not the current token. If it is the previous one, the token was copied.
-        let replayed: Option<(i64, i64)> =
-            db::query_as("DELETE FROM sessions WHERE previous_refresh_token_hash = $1 RETURNING id, user_id")
-                .bind(&hash)
-                .fetch_optional(&mut *tx)
-                .timed()
-                .await?;
-        tx.commit().await?;
-        if let Some((sid, uid)) = replayed {
-            tracing::warn!("refresh token replay for user {uid}: ended session {sid}");
-        }
-        return Err(refresh_rejected(&state));
-    };
-    if !alive {
-        db::query("DELETE FROM sessions WHERE id = $1")
-            .bind(session_id)
-            .execute(&mut *tx)
-            .timed()
-            .await?;
-        tx.commit().await?;
-        return Err(refresh_rejected(&state));
-    }
-
-    let fresh = random_token("rt_");
-    db::query(
-        "UPDATE sessions SET previous_refresh_token_hash = refresh_token_hash, refresh_token_hash = $2, \
-         last_used_at = @NOW, user_agent = $3, ip = $4 WHERE id = $1",
-    )
-    .bind(session_id)
     .bind(sha256_hex(&fresh))
     .bind(session::user_agent(&client))
     .bind(&client.ip)
-    .execute(&mut *tx)
+    .fetch_optional(&state.db)
     .timed()
     .await?;
-    tx.commit().await?;
+
+    let Some((session_id, user_id)) = rotated else {
+        // Not rotated: an expired session, an inactive user, or a previous (copied) token.
+        let gone: Vec<(i64, i64, Option<Flag>)> = db::query_as(
+            "DELETE FROM sessions WHERE refresh_token_hash = $1 OR previous_refresh_token_hash = $1 \
+             RETURNING id, user_id, previous_refresh_token_hash = $1",
+        )
+        .bind(&hash)
+        .fetch_all(&state.db)
+        .timed()
+        .await?;
+        for (sid, uid, replayed) in gone {
+            if replayed.is_some_and(|Flag(r)| r) {
+                tracing::warn!("refresh token replay for user {uid}: ended session {sid}");
+            }
+        }
+        return Err(refresh_rejected(&state));
+    };
     let body = session::access_json(user_id, session_id, &state.config);
     Ok(session::with_cookie(
         Json(body).into_response(),

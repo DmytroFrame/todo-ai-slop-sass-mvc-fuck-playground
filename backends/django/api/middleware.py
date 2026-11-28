@@ -8,7 +8,7 @@ from django.core.exceptions import RequestDataTooBig
 from django.db import connection
 from django.http import HttpResponse, JsonResponse
 
-from . import timing
+from . import replicas, timing
 from .auth import client_ip
 from .http import ApiError
 
@@ -36,6 +36,7 @@ class ApiMiddleware:
 
     def __call__(self, request):
         started = time.monotonic()
+        replicas.start(request)
         if settings.TASKLY["SERVER_TIMING"]:
             timing.reset()
             with connection.execute_wrapper(timing.db_wrapper):

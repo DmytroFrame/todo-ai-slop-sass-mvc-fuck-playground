@@ -5,6 +5,7 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
+from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
 from .. import validation
@@ -122,32 +123,34 @@ def refresh(request):
         return _refresh_rejected()
     token_hash = sha256_hex(token)
 
-    with transaction.atomic():
-        session = (
-            Session.objects.select_for_update(of=("self",))
-            .select_related("user")
-            .filter(refresh_token_hash=token_hash)
-            .first()
-        )
-        if session is None:
-            replayed = Session.objects.filter(previous_refresh_token_hash=token_hash)
-            for s in replayed:
-                log.warning("refresh token replay for user %s: ended session %s", s.user_id, s.id)
-            replayed.delete()
-            return _refresh_rejected()
-        if session.last_used_at <= alive_since() or not session.user.is_active:
-            session.delete()
-            return _refresh_rejected()
-
-        fresh = random_token("rt_")
-        Session.objects.filter(id=session.id).update(
-            previous_refresh_token_hash=session.refresh_token_hash,
-            refresh_token_hash=sha256_hex(fresh),
+    # One UPDATE, no transaction: the row is locked only while it is updated. A
+    # concurrent refresh with the same token re-checks the condition after this one
+    # commits, finds the token rotated away and is treated like a replay below.
+    fresh = random_token("rt_")
+    fresh_hash = sha256_hex(fresh)
+    active_user = User.objects.filter(id=OuterRef("user_id"), is_active=True)
+    rotated = (
+        Session.objects.filter(refresh_token_hash=token_hash, last_used_at__gt=alive_since())
+        .filter(Exists(active_user))
+        .update(
+            previous_refresh_token_hash=token_hash,
+            refresh_token_hash=fresh_hash,
             last_used_at=timezone.now(),
             user_agent=user_agent(request),
             ip=client_ip(request),
         )
-    return set_refresh_cookie(ok(access_token_json(session.user_id, session.id)), fresh)
+    )
+    if rotated:
+        session = Session.objects.values("id", "user_id").get(refresh_token_hash=fresh_hash)
+        return set_refresh_cookie(ok(access_token_json(session["user_id"], session["id"])), fresh)
+
+    # Not rotated: an expired session, an inactive user, or a previous (copied) token.
+    gone = Session.objects.filter(Q(refresh_token_hash=token_hash) | Q(previous_refresh_token_hash=token_hash))
+    for s in gone.values("id", "user_id", "previous_refresh_token_hash"):
+        if s["previous_refresh_token_hash"] == token_hash:
+            log.warning("refresh token replay for user %s: ended session %s", s["user_id"], s["id"])
+    gone.delete()
+    return _refresh_rejected()
 
 
 def _consume_email_token(raw, purpose):
