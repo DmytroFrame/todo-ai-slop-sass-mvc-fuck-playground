@@ -27,6 +27,22 @@ async function makeAdmin(dbs: Databases, raw: string) {
   return 0;
 }
 
+/** PROCESSES > 1: the parent migrated; it runs N children on one port and passes signals on. */
+async function supervise(config: Config, log: Logger): Promise<number> {
+  const children = Array.from({ length: config.processes }, () =>
+    Bun.spawn([process.execPath, "run", import.meta.path, "serve"], {
+      env: { ...process.env, TASKLY_CHILD: "1" },
+      stdio: ["ignore", "inherit", "inherit"],
+    }),
+  );
+  log.info(`started ${children.length} processes`);
+  for (const signal of ["SIGTERM", "SIGINT"] as const) {
+    process.once(signal, () => children.forEach((child) => child.kill(signal)));
+  }
+  const codes = await Promise.all(children.map((child) => child.exited));
+  return codes.find((code) => code !== 0) ?? 0;
+}
+
 async function serve(config: Config, log: Logger, dbs: Databases) {
   const c = createContainer(config, log, dbs);
   const fetch = createFetch(c);
@@ -36,6 +52,7 @@ async function serve(config: Config, log: Logger, dbs: Databases) {
     port: config.port,
     maxRequestBodySize: config.maxBodyBytes + DRAIN_LIMIT, // app.ts answers 413 above MAX_BODY_BYTES
     idleTimeout: config.idleTimeoutSecs,
+    reusePort: config.processes > 1, // the kernel spreads connections over the processes
     fetch(req, srv) {
       const forwarded = config.trustProxy ? req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() : undefined;
       const ip = forwarded && forwarded.length < 64 ? forwarded : (srv.requestIP(req)?.address ?? "unknown");
@@ -77,11 +94,13 @@ async function main(argv: string[]): Promise<number> {
   const dbs = Databases.open(config, { replicas: command === "serve" });
   try {
     if (command === "make-admin") return await makeAdmin(dbs, arg!);
-    await applyMigrations(dbs, log);
+    const child = process.env.TASKLY_CHILD === "1";
+    if (!child) await applyMigrations(dbs, log);
     if (command === "migrate") {
       log.info("migrations applied");
       return 0;
     }
+    if (config.processes > 1 && !child) return await supervise(config, log);
     await serve(config, log, dbs);
     return 0;
   } catch (err) {

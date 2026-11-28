@@ -70,5 +70,8 @@ Docker, from the repository root: `docker compose up --build api-bun`.
   Browsers and HTTP client libraries don't pipeline, so the conformance runner treats
   this backend like Django (behind a proxy) and skips the raw protocol checks; the
   others (431, 501, 413, HEAD) pass.
-- `WORKERS` only sizes the connection pool (`DB_POOL_SIZE` defaults to it): Bun runs
-  one event loop. For more CPUs run more processes or containers.
+- One process runs one event loop (one CPU for JavaScript; hashing uses the thread
+  pool). `PROCESSES=N` starts N serving processes on one port (`reusePort`; the kernel
+  spreads connections), after the parent has applied migrations. `WORKERS` /
+  `DB_POOL_SIZE` size the connection pool of each process. Like Django, the rate
+  limiter is per process.

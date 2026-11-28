@@ -197,6 +197,7 @@ Environment variables (all backends):
 | `CORS_ALLOW_ORIGIN` | unset | allowed origin for cross-origin clients (no credentials) |
 | `WORKERS` | `16` | worker threads |
 | `DB_POOL_SIZE` | `WORKERS` | database connections (Django: one per thread) |
+| `PROCESSES` | `1` | serving processes, for backends with one event loop or interpreter per process (Django, Bun) |
 | `MAX_BODY_BYTES` | `1048576` | request body limit |
 | `LOG_LEVEL` | `info` | `warn` silences the per-request log line |
 | `SERVER_TIMING` | `0` | add a `Server-Timing` header: `db` (with query count), `pool` where measurable, `hash` (password hashing), `app` (the rest), `total` |

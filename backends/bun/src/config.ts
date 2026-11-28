@@ -13,6 +13,8 @@ export interface Config {
   databaseReadUrl: string | null;
   readAfterWriteSecs: number;
   dbPoolSize: number;
+  /** PROCESSES: serving processes sharing the port (one event loop each). */
+  processes: number;
   jwtSecret: string;
   accessTokenTtl: number;
   argon2: { memoryKib: number; iterations: number; parallelism: number };
@@ -99,6 +101,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     readAfterWriteSecs: int("READ_AFTER_WRITE_SECONDS", 2, 0, 3600),
     // One event loop: WORKERS only sizes the connection pool, like the other backends.
     dbPoolSize: int("DB_POOL_SIZE", workers, 1, 1024),
+    processes: int("PROCESSES", 1, 1, 256),
     jwtSecret: jwtSecret ?? "",
     accessTokenTtl: int("ACCESS_TOKEN_TTL", 900, 30, 24 * 3600),
     argon2: {
