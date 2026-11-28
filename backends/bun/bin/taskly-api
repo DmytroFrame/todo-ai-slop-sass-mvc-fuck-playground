@@ -1,0 +1,4 @@
+#!/usr/bin/env sh
+# The standard backend CLI (spec/README.md §7) for the Bun implementation.
+#   taskly-api migrate | serve | make-admin <email>
+cd "$(dirname "$0")/.." && exec bun run src/main.ts "$@"
