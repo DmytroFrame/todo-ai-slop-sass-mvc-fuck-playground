@@ -1,0 +1,22 @@
+{
+  "name": "taskly-api-bun",
+  "private": true,
+  "type": "module",
+  "description": "Taskly backend on Bun + Elysia (spec/README.md)",
+  "scripts": {
+    "start": "bun run src/main.ts serve",
+    "migrate": "bun run src/main.ts migrate",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "elysia": "1.4.32",
+    "nodemailer": "10.5.0",
+    "pino": "10.4.0"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.4",
+    "@types/nodemailer": "8.0.2",
+    "typescript": "7.0.2"
+  }
+}

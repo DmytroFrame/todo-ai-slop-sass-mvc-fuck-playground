@@ -1,7 +1,7 @@
 # Taskly backend standard
 
-Everything a Taskly backend must implement, in any language. The three
-implementations in `backends/` (C, Rust, Django) follow it and are interchangeable:
+Everything a Taskly backend must implement, in any language. The four
+implementations in `backends/` (C, Rust, Django, Bun) follow it and are interchangeable:
 they can serve the same database at the same time, and a token issued by one is
 accepted by the others.
 

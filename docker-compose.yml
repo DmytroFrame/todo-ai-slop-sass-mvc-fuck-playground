@@ -49,12 +49,17 @@ services:
     build: { context: ., dockerfile: backends/django/Dockerfile }
     ports: ["8083:8080"]
 
+  api-bun:
+    <<: *backend
+    build: { context: ., dockerfile: backends/bun/Dockerfile }
+    ports: ["8084:8080"]
+
   ui:
     build: { context: ., dockerfile: frontend/Dockerfile }
     environment:
-      API_UPSTREAM: api-rust:8080  # or api-c:8080 / api-django:8080
+      API_UPSTREAM: api-rust:8080  # or api-c:8080 / api-django:8080 / api-bun:8080
     ports: ["3000:80"]
-    depends_on: [api-c, api-rust, api-django]
+    depends_on: [api-c, api-rust, api-django, api-bun]
 
 volumes:
   pgdata:

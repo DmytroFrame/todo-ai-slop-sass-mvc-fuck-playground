@@ -1,7 +1,7 @@
 # Taskly
 
 A task-management SaaS built around **one written standard** and several
-interchangeable implementations of it: backends in C, Rust and Django, and a SolidJS
+interchangeable implementations of it: backends in C, Rust, Django and Bun, and a SolidJS
 web client. Any backend can serve the same database, and the web client works with
 any of them.
 
@@ -19,10 +19,11 @@ backends/
   c/                        C17, own HTTP server, libpq/SQLite, OpenSSL
   rust/                     axum, sqlx (PostgreSQL/SQLite), rustls
   django/                   plain Django JSON API (PostgreSQL/SQLite)
+  bun/                      TypeScript on Bun + Elysia, raw SQL (PostgreSQL/SQLite)
 
 frontend/                   SolidJS + TypeScript, types generated from the OpenAPI file
 deploy/backend.env.example  configuration shared by every backend
-docker-compose.yml          PostgreSQL + all three backends + the web app
+docker-compose.yml          PostgreSQL + all four backends + the web app
 Makefile                    build and test everything
 ```
 
@@ -45,7 +46,7 @@ Makefile                    build and test everything
 ## Quick start
 
 ```bash
-docker compose up --build          # http://localhost:3000 (UI), :8081 C, :8082 Rust, :8083 Django
+docker compose up --build          # http://localhost:3000 (UI), :8081 C, :8082 Rust, :8083 Django, :8084 Bun
 docker compose exec api-rust taskly-api make-admin you@example.com
 ```
 
@@ -55,7 +56,7 @@ Verification and reset emails are printed in the backend logs
 ## Development
 
 Requirements: CMake and OpenSSL ≥ 3.2 + libpq + libcurl (C), Rust 1.85+ (Rust),
-Python 3.12+ (Django and the test tools), Node 22+ (frontend), PostgreSQL with `psql`.
+Python 3.12+ (Django and the test tools), Bun 1.4+, Node 22+ (frontend), PostgreSQL with `psql`.
 
 ```bash
 make build                                    # everything
@@ -64,7 +65,8 @@ make test PG_URL=postgresql://localhost:5432  # unit, schema parity, conformance
 
 Individual parts have their own READMEs: [`spec`](spec/README.md),
 [`backends/c`](backends/c/README.md), [`backends/rust`](backends/rust/README.md),
-[`backends/django`](backends/django/README.md), [`frontend`](frontend/README.md).
+[`backends/django`](backends/django/README.md), [`backends/bun`](backends/bun/README.md),
+[`frontend`](frontend/README.md), [`loadtest`](loadtest/README.md).
 
 ## Adding a backend in another language
 

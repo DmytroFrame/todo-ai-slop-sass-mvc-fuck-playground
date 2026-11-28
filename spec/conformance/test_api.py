@@ -647,11 +647,12 @@ class ProtocolTests(unittest.TestCase):
                 chunks.append(chunk)
         return b"".join(chunks).decode(errors="replace")
 
+    # Every HTTP/1.1 request carries Host (RFC 9112 §3.2); servers may reject one without it.
     def test_malformed_requests(self):
         self.assertIn(" 400 ", self.raw(b"GARBAGE\r\n\r\n").split("\r\n")[0])
-        self.assertIn(" 501 ", self.raw(b"POST /api/v1/auth/login HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"))
-        self.assertIn(" 413 ", self.raw(b"POST /api/v1/auth/login HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n"))
-        self.assertIn(" 431 ", self.raw(b"GET / HTTP/1.1\r\nX: " + b"a" * 20000 + b"\r\n\r\n"))
+        self.assertIn(" 501 ", self.raw(b"POST /api/v1/auth/login HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"))
+        self.assertIn(" 413 ", self.raw(b"POST /api/v1/auth/login HTTP/1.1\r\nHost: x\r\nContent-Length: 99999999\r\n\r\n"))
+        self.assertIn(" 431 ", self.raw(b"GET / HTTP/1.1\r\nHost: x\r\nX: " + b"a" * 20000 + b"\r\n\r\n"))
 
     def test_keep_alive_pipelining(self):
         resp = self.raw(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n"
@@ -659,7 +660,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(resp.count("HTTP/1.1 200 OK"), 2)
 
     def test_head_has_no_body(self):
-        resp = self.raw(b"HEAD /healthz HTTP/1.1\r\nConnection: close\r\n\r\n")
+        resp = self.raw(b"HEAD /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
         self.assertTrue(resp.startswith("HTTP/1.1 200"))
         self.assertTrue(resp.endswith("\r\n\r\n"))
 

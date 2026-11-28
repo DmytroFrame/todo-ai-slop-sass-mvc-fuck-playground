@@ -1,0 +1,11 @@
+# Build context is the repository root; keep local build output and caches out of it.
+**/node_modules
+**/.venv
+backends/c/build*
+backends/rust/target
+frontend/dist
+frontend/test-results
+frontend/playwright-report
+loadtest/results
+**/*.sqlite3*
+.git
