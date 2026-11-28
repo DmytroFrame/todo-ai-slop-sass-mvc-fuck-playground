@@ -35,6 +35,7 @@ typedef struct {
     size_t content_length;
     bool keep_alive;
     char client_ip[64];
+    double queue_ms;      /* time the complete request waited for a worker */
 } http_request_t;
 
 typedef struct {
