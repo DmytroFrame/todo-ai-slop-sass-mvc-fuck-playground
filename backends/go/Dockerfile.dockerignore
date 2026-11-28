@@ -1,0 +1,4 @@
+*
+!spec/db/migrations/
+!backends/go/
+backends/go/build/
