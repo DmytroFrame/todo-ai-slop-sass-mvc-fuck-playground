@@ -1,0 +1,11 @@
+#!/usr/bin/env sh
+# The standard backend CLI (spec/README.md §7) for the Go implementation.
+#   taskly-api migrate | serve | make-admin <email>
+# Runs the binary built by `go build -o build/taskly-api ./cmd/taskly-api`.
+dir="$(cd "$(dirname "$0")/.." && pwd)"
+exe="$dir/build/taskly-api"
+if [ ! -x "$exe" ]; then
+  echo "taskly-api: $exe not found; build it: cd backends/go && go build -o build/taskly-api ./cmd/taskly-api" >&2
+  exit 1
+fi
+exec "$exe" "$@"
